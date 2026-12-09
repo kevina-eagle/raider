@@ -1,8 +1,7 @@
-import { useEffect, useMemo, useState } from "react";
-import { AlertTriangle, Check, Copy, Minus, Plus } from "lucide-react";
+import { useEffect, useMemo, useRef, useState } from "react";
+import { AlertTriangle, Check, ChevronDown, Copy, Minus, Plus } from "lucide-react";
 import {
   LEVELS,
-  LEVEL_ORDER,
   PROFILES,
   calculate,
   cellRole,
@@ -19,11 +18,9 @@ import {
   formatPercent,
   formatRate,
   formatSizeInput,
-  groupOptions,
   isLevel,
   isUnit,
   matchingProfile,
-  mirrorOptions,
   profileById,
   stripeRows,
   summaryText,
@@ -73,6 +70,7 @@ const DEFAULTS: Saved = {
 
 const RESERVE_PRESETS = [0, 5, 10, 20];
 const URE_PRESETS = [14, 15, 16, 17];
+const INPUT_SETTLE_MS = 800;
 
 function toInputs(saved: Saved): Inputs {
   const size = Number(saved.sizeText);
@@ -117,6 +115,15 @@ export function Calculator() {
   const [hydrated, setHydrated] = useState(false);
   const [copied, setCopied] = useState(false);
   const [assumptionsOpen, setAssumptionsOpen] = useState(false);
+  const [settled, setSettled] = useState({
+    driveCount: DEFAULTS.driveCount,
+    spares: DEFAULTS.spares,
+    sizeText: DEFAULTS.sizeText,
+  });
+  const [settleLive, setSettleLive] = useState(false);
+  const [flushId, setFlushId] = useState(0);
+  const editingRef = useRef(false);
+  const immediateRef = useRef(false);
 
   useEffect(() => {
     const stored = loadSaved();
@@ -129,14 +136,62 @@ export function Calculator() {
     localStorage.setItem(STORAGE_KEY, JSON.stringify(saved));
   }, [saved, hydrated]);
 
-  const inputs = useMemo(() => toInputs(saved), [saved]);
+  useEffect(() => {
+    if (!hydrated) return;
+    const apply = () => {
+      const next = {
+        driveCount: saved.driveCount,
+        spares: saved.spares,
+        sizeText: saved.sizeText,
+      };
+      if (editingRef.current && !calculate(toInputs({ ...saved, ...next })).ok) return;
+      setSettled(next);
+    };
+    if (!settleLive || immediateRef.current) {
+      immediateRef.current = false;
+      apply();
+      if (!settleLive) setSettleLive(true);
+      return;
+    }
+    const id = window.setTimeout(apply, INPUT_SETTLE_MS);
+    return () => window.clearTimeout(id);
+  }, [
+    saved.driveCount,
+    saved.spares,
+    saved.sizeText,
+    saved.level,
+    saved.groups,
+    saved.mirrorWidth,
+    saved.driveUnit,
+    saved.reservePct,
+    hydrated,
+    settleLive,
+    flushId,
+  ]);
+
+  function requestFlush() {
+    immediateRef.current = true;
+    setFlushId((n) => n + 1);
+  }
+
+  const live = useMemo(() => toInputs(saved), [saved]);
+  const inputs = useMemo(
+    () =>
+      toInputs({
+        ...saved,
+        driveCount: settled.driveCount,
+        spares: settled.spares,
+        sizeText: settled.sizeText,
+      }),
+    [saved, settled],
+  );
   const calc = useMemo(() => calculate(inputs), [inputs]);
   const rows = useMemo(() => compare(inputs), [inputs]);
   const active = saved.driveCount - saved.spares;
-  const profile = matchingProfile(inputs);
+  const profile = matchingProfile(live);
 
   useEffect(() => {
-    const coerced = coerce(inputs);
+    const coerced = coerce(live);
     setSaved((current) => {
       if (
         current.driveCount === coerced.driveCount &&
@@ -154,7 +209,7 @@ export function Calculator() {
         mirrorWidth: coerced.mirrorWidth,
       };
     });
-  }, [inputs]);
+  }, [live]);
 
   function patch(partial: Partial<Saved>) {
     setSaved((current) => ({ ...current, ...partial }));
@@ -195,10 +250,6 @@ export function Calculator() {
     }
   }
 
-  const mirrorChoices = mirrorOptions(active);
-  const nestedLevel = saved.level === "raid50" || saved.level === "raid60" ? saved.level : null;
-  const groupChoices = nestedLevel ? groupOptions(nestedLevel, active) : [];
-
   return (
     <div className="mx-auto flex w-full max-w-6xl flex-col gap-8 px-4 py-8 sm:px-6 sm:py-10">
       <header className="flex items-end justify-between gap-4">
@@ -217,17 +268,24 @@ export function Calculator() {
         </button>
       </header>
 
-      <div className="grid items-start gap-6 lg:grid-cols-3">
-        <div className="flex flex-col gap-4 lg:col-span-1 lg:col-start-1">
+      <div className="flex flex-col gap-4">
+          <ResultHero saved={saved} calc={calc} onCopy={copySummary} copied={copied} />
           <section className="rounded-xl border border-line bg-surface p-5">
             <h2 className="text-sm font-medium text-foreground">Drives</h2>
-            <div className="mt-3 flex flex-col gap-4">
+            <div className="mt-3 grid items-start gap-4 md:grid-cols-3">
               <Stepper
                 label="Drive count"
                 value={saved.driveCount}
                 min={1}
                 max={240}
-                onChange={(driveCount) => patch({ driveCount })}
+                onEditing={(editing) => {
+                  editingRef.current = editing;
+                }}
+                onChange={(driveCount, immediate) => {
+                  if (immediate) editingRef.current = false;
+                  patch({ driveCount });
+                  if (immediate) requestFlush();
+                }}
               />
               <Stepper
                 label="Hot spares"
@@ -235,130 +293,85 @@ export function Calculator() {
                 value={saved.spares}
                 min={0}
                 max={Math.max(0, saved.driveCount - 1)}
-                onChange={(spares) => patch({ spares })}
+                onEditing={(editing) => {
+                  editingRef.current = editing;
+                }}
+                onChange={(spares, immediate) => {
+                  if (immediate) editingRef.current = false;
+                  patch({ spares });
+                  if (immediate) requestFlush();
+                }}
               />
-              <div>
-                <label htmlFor="drive-size" className="text-xs text-subtle">
+              <div className="min-w-0">
+                <label htmlFor="drive-size" className="flex h-5 items-center text-xs text-subtle">
                   Capacity each
                 </label>
-                <div className="mt-2 flex gap-2">
+                <div className="mt-2 flex h-11 overflow-hidden rounded-md border border-line bg-background">
                   <input
                     id="drive-size"
                     inputMode="decimal"
                     autoComplete="off"
                     value={saved.sizeText}
+                    onFocus={() => {
+                      editingRef.current = true;
+                    }}
+                    onBlur={() => {
+                      editingRef.current = false;
+                      requestFlush();
+                    }}
                     onChange={(event) => {
                       const next = event.target.value;
                       if (/^\d{0,4}(\.\d{0,4})?$/.test(next)) patch({ sizeText: next });
                     }}
-                    className="h-11 min-w-0 flex-1 rounded-md border border-line bg-background px-3 font-mono text-sm text-foreground"
+                    className="h-full min-w-0 flex-1 bg-transparent px-3 font-mono text-sm leading-5 text-foreground outline-none"
                   />
                   <label className="sr-only" htmlFor="drive-unit">
                     Unit
                   </label>
-                  <select
-                    id="drive-unit"
-                    value={saved.driveUnit}
-                    onChange={(event) => changeUnit(event.target.value as Unit)}
-                    className="h-11 rounded-md border border-line bg-background px-2 font-mono text-sm text-foreground"
-                  >
-                    {(["TB", "GB", "PB", "TiB", "GiB", "PiB"] as const).map((unit) => (
-                      <option key={unit} value={unit}>
-                        {unit}
-                      </option>
-                    ))}
-                  </select>
+                  <div className="relative h-full shrink-0 border-l border-line">
+                    <select
+                      id="drive-unit"
+                      value={saved.driveUnit}
+                      onChange={(event) => {
+                        changeUnit(event.target.value as Unit);
+                        requestFlush();
+                      }}
+                      className="h-full appearance-none bg-transparent py-0 pr-8 pl-3 font-mono text-sm leading-5 text-foreground outline-none"
+                    >
+                      {(["TB", "GB", "PB", "TiB", "GiB", "PiB"] as const).map((unit) => (
+                        <option key={unit} value={unit}>
+                          {unit}
+                        </option>
+                      ))}
+                    </select>
+                    <ChevronDown
+                      className="pointer-events-none absolute top-1/2 right-2 size-4 -translate-y-1/2 text-muted"
+                      aria-hidden="true"
+                    />
+                  </div>
                 </div>
               </div>
             </div>
           </section>
 
-          <section className="rounded-xl border border-line bg-surface p-5">
-            <h2 className="text-sm font-medium text-foreground">Layout</h2>
-            <div className="mt-3 grid grid-cols-2 gap-2">
-              {LEVEL_ORDER.map((level) => {
-                const selected = saved.level === level;
-                return (
-                  <button
-                    key={level}
-                    type="button"
-                    aria-pressed={selected}
-                    onClick={() => patch({ level })}
-                    className={
-                      "motion min-h-11 rounded-md border px-3 py-2 text-left " +
-                      (selected
-                        ? "border-line-strong bg-elevated text-foreground"
-                        : "border-line bg-background text-muted hover:border-line-strong hover:text-foreground")
-                    }
-                  >
-                    <span className="block text-sm font-medium">{LEVELS[level].name}</span>
-                    <span className="mt-0.5 block text-xs leading-snug text-subtle">{LEVELS[level].blurb}</span>
-                  </button>
-                );
-              })}
-            </div>
-
-            {saved.level === "raid10" ? (
-              <div className="mt-4">
-                <p className="text-xs text-subtle">Mirror width</p>
-                <div className="mt-2 flex gap-2">
-                  {([2, 3] as const).map((width) => {
-                    const enabled = mirrorChoices.includes(width);
-                    const selected = saved.mirrorWidth === width && enabled;
-                    return (
-                      <button
-                        key={width}
-                        type="button"
-                        disabled={!enabled}
-                        aria-pressed={selected}
-                        onClick={() => patch({ mirrorWidth: width })}
-                        className={
-                          "motion h-11 flex-1 rounded-md border px-3 text-sm disabled:cursor-not-allowed disabled:opacity-40 " +
-                          (selected
-                            ? "border-line-strong bg-elevated text-foreground"
-                            : "border-line bg-background text-muted hover:border-line-strong")
-                        }
-                      >
-                        {width}-way
-                      </button>
-                    );
-                  })}
-                </div>
-              </div>
-            ) : null}
-
-            {nestedLevel && groupChoices.length > 0 ? (
-              <div className="mt-4">
-                <p className="text-xs text-subtle">Parity groups</p>
-                <div className="mt-2 flex flex-col gap-2">
-                  {groupChoices.map((groups) => {
-                    const selected = saved.groups === groups;
-                    return (
-                      <button
-                        key={groups}
-                        type="button"
-                        aria-pressed={selected}
-                        onClick={() => patch({ groups })}
-                        className={
-                          "motion h-11 rounded-md border px-3 text-left text-sm " +
-                          (selected
-                            ? "border-line-strong bg-elevated text-foreground"
-                            : "border-line bg-background text-muted hover:border-line-strong")
-                        }
-                      >
-                        {groups} groups of {active / groups}
-                      </button>
-                    );
-                  })}
-                </div>
-              </div>
-            ) : null}
-          </section>
+          <CompareCard
+            rows={rows}
+            unit={saved.driveUnit}
+            selected={saved.level}
+            onPick={(level, groups, mirrorWidth) => patch({ level, groups, mirrorWidth })}
+          />
+          {calc.ok ? (
+            <>
+              <LayoutCard saved={saved} calc={calc} />
+              <PerformanceCard saved={saved} calc={calc} />
+              <RiskCard saved={saved} calc={calc} />
+            </>
+          ) : null}
 
           <section className="rounded-xl border border-line bg-surface p-5">
             <h2 className="text-sm font-medium text-foreground">Drive profile</h2>
             <p className="mt-1 text-xs text-subtle">Fills the performance and failure assumptions.</p>
-            <div className="mt-3 grid grid-cols-2 gap-2">
+            <div className="mt-3 grid grid-cols-2 gap-2 sm:grid-cols-4">
               {PROFILES.map((item) => {
                 const selected = profile?.id === item.id;
                 return (
@@ -477,24 +490,6 @@ export function Calculator() {
               </div>
             ) : null}
           </section>
-        </div>
-
-        <div className="flex min-w-0 flex-col gap-4 lg:col-span-2 lg:col-start-2">
-          <ResultHero saved={saved} calc={calc} onCopy={copySummary} copied={copied} />
-          <CompareCard
-            rows={rows}
-            unit={saved.driveUnit}
-            selected={saved.level}
-            onPick={(level, groups, mirrorWidth) => patch({ level, groups, mirrorWidth })}
-          />
-          {calc.ok ? (
-            <>
-              <LayoutCard saved={saved} calc={calc} />
-              <PerformanceCard saved={saved} calc={calc} />
-              <RiskCard saved={saved} calc={calc} />
-            </>
-          ) : null}
-        </div>
       </div>
     </div>
   );
@@ -831,47 +826,59 @@ function Stepper({
   min,
   max,
   onChange,
+  onEditing,
 }: {
   label: string;
   hint?: string;
   value: number;
   min: number;
   max: number;
-  onChange: (value: number) => void;
+  onChange: (value: number, immediate?: boolean) => void;
+  onEditing?: (editing: boolean) => void;
 }) {
   const [text, setText] = useState(String(value));
+  const focused = useRef(false);
 
   useEffect(() => {
+    if (focused.current) return;
     setText(String(value));
   }, [value]);
 
-  function commit(raw: string) {
+  function commit(raw: string, immediate: boolean) {
     if (raw === "") {
-      onChange(min);
+      onChange(min, immediate);
       setText(String(min));
       return;
     }
     const n = Number(raw);
     const next = Number.isFinite(n) ? Math.min(max, Math.max(min, Math.round(n))) : min;
-    onChange(next);
+    onChange(next, immediate);
+    setText(String(next));
+  }
+
+  function nudge(delta: number) {
+    const parsed = Number(text);
+    const base = text !== "" && Number.isFinite(parsed) ? parsed : value;
+    const next = Math.min(max, Math.max(min, Math.round(base + delta)));
+    onChange(next, true);
     setText(String(next));
   }
 
   return (
     <div>
-      <div className="flex items-baseline justify-between gap-2">
+      <div className="flex h-5 items-center justify-between gap-2">
         <label className="text-xs text-subtle" htmlFor={`step-${label}`}>
           {label}
         </label>
-        {hint ? <span className="text-xs text-subtle">{hint}</span> : null}
+        {hint ? <span className="shrink-0 text-xs text-subtle">{hint}</span> : null}
       </div>
-      <div className="mt-2 flex h-11 overflow-hidden rounded-md border border-line bg-background">
+      <div className="mt-2 flex h-11 items-center overflow-hidden rounded-md border border-line bg-background text-sm leading-5">
         <button
           type="button"
           aria-label={`Decrease ${label}`}
-          disabled={value <= min}
-          onClick={() => onChange(Math.max(min, value - 1))}
-          className="motion flex w-11 items-center justify-center text-muted disabled:opacity-40 hover:text-foreground"
+          disabled={value <= min && (text === "" || Number(text) <= min)}
+          onClick={() => nudge(-1)}
+          className="motion flex h-full w-11 shrink-0 items-center justify-center text-muted disabled:opacity-40 hover:text-foreground"
         >
           <Minus className="size-4" aria-hidden="true" />
         </button>
@@ -880,6 +887,15 @@ function Stepper({
           inputMode="numeric"
           autoComplete="off"
           value={text}
+          onFocus={() => {
+            focused.current = true;
+            onEditing?.(true);
+          }}
+          onBlur={() => {
+            focused.current = false;
+            onEditing?.(false);
+            commit(text, true);
+          }}
           onChange={(event) => {
             const next = event.target.value;
             if (!/^\d{0,3}$/.test(next)) return;
@@ -888,15 +904,14 @@ function Stepper({
             const n = Number(next);
             if (n >= min && n <= max) onChange(n);
           }}
-          onBlur={() => commit(text)}
-          className="w-full bg-transparent text-center font-mono text-sm text-foreground outline-none"
+          className="h-full w-full bg-transparent p-0 text-center font-mono text-sm leading-5 text-foreground outline-none"
         />
         <button
           type="button"
           aria-label={`Increase ${label}`}
-          disabled={value >= max}
-          onClick={() => onChange(Math.min(max, value + 1))}
-          className="motion flex w-11 items-center justify-center text-muted disabled:opacity-40 hover:text-foreground"
+          disabled={value >= max && (text === "" || Number(text) >= max)}
+          onClick={() => nudge(1)}
+          className="motion flex h-full w-11 shrink-0 items-center justify-center text-muted disabled:opacity-40 hover:text-foreground"
         >
           <Plus className="size-4" aria-hidden="true" />
         </button>
