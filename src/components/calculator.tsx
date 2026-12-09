@@ -118,6 +118,8 @@ export function decodeShare(token: string): ShareFields | null {
   }
 }
 
+let handoff: Saved | null = null;
+
 function loadSaved(): Saved | null {
   try {
     const raw = localStorage.getItem(STORAGE_KEY);
@@ -139,7 +141,7 @@ function loadSaved(): Saved | null {
 
 export function Calculator({ shared = null }: { shared?: ShareFields | null }) {
   const router = useRouter();
-  const initial = shared ? { ...DEFAULTS, ...shared } : DEFAULTS;
+  const initial = shared ? { ...DEFAULTS, ...shared } : (handoff ?? DEFAULTS);
   const [saved, setSaved] = useState<Saved>(initial);
   const [hydrated, setHydrated] = useState(false);
   const [copied, setCopied] = useState(false);
@@ -156,9 +158,15 @@ export function Calculator({ shared = null }: { shared?: ShareFields | null }) {
   const immediateRef = useRef(false);
 
   useEffect(() => {
-    const stored = loadSaved();
-    if (stored) {
-      const next = shared ? { ...stored, ...shared } : stored;
+    if (shared) {
+      const next = { ...(loadSaved() ?? DEFAULTS), ...shared };
+      handoff = next;
+      localStorage.setItem(STORAGE_KEY, JSON.stringify(next));
+      void router.navigate({ to: "/", replace: true });
+      return;
+    }
+    const next = handoff ?? loadSaved();
+    if (next) {
       setSaved(next);
       setSettled({
         driveCount: next.driveCount,
@@ -168,10 +176,14 @@ export function Calculator({ shared = null }: { shared?: ShareFields | null }) {
     }
     setHydrated(true);
     setTheme(document.documentElement.getAttribute("data-theme") === "dark" ? "dark" : "light");
-  }, [shared]);
+    const clear = window.setTimeout(() => {
+      handoff = null;
+    }, 0);
+    return () => window.clearTimeout(clear);
+  }, [shared, router]);
 
   useEffect(() => {
-    if (!hydrated) return;
+    if (!hydrated || handoff) return;
     localStorage.setItem(STORAGE_KEY, JSON.stringify(saved));
   }, [saved, hydrated]);
 
@@ -230,8 +242,8 @@ export function Calculator({ shared = null }: { shared?: ShareFields | null }) {
   const profile = matchingProfile(live);
 
   useEffect(() => {
-    const coerced = coerce(live);
     setSaved((current) => {
+      const coerced = coerce(toInputs(current));
       if (
         current.driveCount === coerced.driveCount &&
         current.spares === coerced.spares &&
