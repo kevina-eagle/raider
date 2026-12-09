@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import {
   atLeastFailures,
   calculate,
+  formatDuration,
   convertSizeText,
   isSizeText,
   SIZE_INPUT_PATTERN,
@@ -27,6 +28,9 @@ function inputs(partial: Partial<Inputs>): Inputs {
     rebuildMBps: 120,
     ureExponent: 15,
     afrPct: 0.8,
+    // No replacement wait and a full pool, so older tests see a plain rebuild.
+    replaceHours: 0,
+    fillPct: 100,
     ...partial,
   };
 }
@@ -201,6 +205,71 @@ describe("failures during a rebuild", () => {
     const calc = ok({ level: "raid0" });
     assert.equal(calc.dataLossProbability, 0);
     assert.equal(calc.redundancyLossProbability, null);
+  });
+});
+
+describe("time running degraded", () => {
+  const YEAR = 365.25 * 24 * 3600;
+
+  it("without a hot spare, the wait for a replacement counts as exposure", () => {
+    const calc = ok({ level: "raid5", replaceHours: 24 });
+    assert.equal(calc.waitSeconds, 24 * 3600);
+    assert.equal(calc.degradedSeconds, 24 * 3600 + calc.rebuildSeconds);
+    const p = (0.8 / 100) * (calc.degradedSeconds / YEAR);
+    assert.ok(Math.abs(calc.dataLossProbability - atLeastFailures(11, 1, p)) < 1e-15);
+  });
+
+  it("a hot spare starts the rebuild at once, so there is no wait", () => {
+    const calc = ok({ level: "raid5", driveCount: 13, spares: 1, replaceHours: 72 });
+    assert.equal(calc.waitSeconds, 0);
+    assert.equal(calc.degradedSeconds, calc.rebuildSeconds);
+  });
+
+  it("a hot spare lowers the data-loss risk of the same array", () => {
+    const noSpare = ok({ level: "raid5", driveCount: 12, replaceHours: 72 });
+    const withSpare = ok({ level: "raid5", driveCount: 13, spares: 1, replaceHours: 72 });
+    assert.equal(noSpare.active, withSpare.active);
+    assert.ok(withSpare.dataLossProbability < noSpare.dataLossProbability / 3);
+  });
+
+  it("the wait does not change rebuild time or read-error odds", () => {
+    const quick = ok({ level: "raid6", replaceHours: 0 });
+    const slow = ok({ level: "raid6", replaceHours: 168 });
+    assert.equal(slow.rebuildSeconds, quick.rebuildSeconds);
+    assert.equal(slow.ureProbability, quick.ureProbability);
+    assert.ok(slow.redundancyLossProbability! > quick.redundancyLossProbability!);
+  });
+
+  it("durations show at most one decimal", () => {
+    assert.equal(formatDuration(9.259 * 3600), "9.3 hr");
+    assert.equal(formatDuration(1.772 * 86400), "1.8 days");
+    assert.equal(formatDuration(24 * 3600), "24 hr");
+  });
+
+  it("RAID 0 has nothing to wait for", () => {
+    assert.equal(ok({ level: "raid0", replaceHours: 24 }).degradedSeconds, 0);
+  });
+});
+
+describe("ZFS pool fill", () => {
+  it("a half-full pool resilvers half of each drive", () => {
+    const full = ok({ level: "raidz2", fillPct: 100 });
+    const half = ok({ level: "raidz2", fillPct: 50 });
+    assert.equal(half.resilverFraction, 0.5);
+    assert.equal(half.rebuildSeconds, full.rebuildSeconds / 2);
+    assert.equal(half.rebuildReadBytes, full.rebuildReadBytes / 2);
+    assert.ok(half.ureProbability < full.ureProbability);
+  });
+
+  it("does not affect other levels, which rebuild the whole drive", () => {
+    const calc = ok({ level: "raid6", fillPct: 50 });
+    assert.equal(calc.resilverFraction, null);
+    assert.equal(calc.rebuildReadBytes, 11 * 8 * TB);
+  });
+
+  it("is kept between 1% and 100%", () => {
+    assert.equal(ok({ level: "raidz1", fillPct: 0 }).resilverFraction, 0.01);
+    assert.equal(ok({ level: "raidz1", fillPct: 150 }).resilverFraction, 1);
   });
 });
 

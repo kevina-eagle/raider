@@ -16,6 +16,8 @@ const SETTINGS: Settings = {
   rebuildMBps: 150,
   ureExponent: 16,
   afrPct: 0.6,
+  replaceHours: 72,
+  fillPct: 80,
 };
 
 function token(payload: string): string {
@@ -42,9 +44,21 @@ describe("share links", () => {
     });
   });
 
+  it("still open links made before the replacement time and pool fill were added", () => {
+    const { replaceHours: _replace, fillPct: _fill, ...older } = SETTINGS;
+    assert.deepEqual(decodeShare(token("raid60|24|0|18|TB|3|3|10|140|200|150|16|0.6")), older);
+  });
+
+  it("reject an out-of-range replacement time or pool fill, or a half-written link", () => {
+    const base = "raid60|24|0|18|TB|3|3|10|140|200|150|16|0.6";
+    assert.notEqual(decodeShare(token(`${base}|72|80`)), null);
+    assert.equal(decodeShare(token(`${base}|72|0`)), null);
+    assert.equal(decodeShare(token(`${base}|72|101`)), null);
+    assert.equal(decodeShare(token(`${base}|9999|80`)), null);
+    assert.equal(decodeShare(token(`${base}|72`)), null);
+  });
+
   it("reject out-of-range or malformed settings", () => {
-    const parts = encodeShare(SETTINGS);
-    assert.notEqual(decodeShare(parts), null);
     assert.equal(decodeShare(token("raid60|24|0|18|TB|3|4|10|140|200|150|16|0.6")), null);
     assert.equal(decodeShare(token("raid60|24|0|18|TB|3|3|10|140|200|150|99|0.6")), null);
     assert.equal(decodeShare(token("raid60|24|0|18|TB|3|3|10|140|200|150|16|")), null);

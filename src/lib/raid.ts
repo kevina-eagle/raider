@@ -44,6 +44,13 @@ export type Inputs = {
   rebuildMBps: number;
   ureExponent: number;
   afrPct: number;
+  /**
+   * Hours from a failure until a replacement drive is in and rebuilding.
+   * Ignored when there is a hot spare, which starts rebuilding at once.
+   */
+  replaceHours: number;
+  /** How full the pool is. Only ZFS uses it: a resilver copies stored data only. */
+  fillPct: number;
 };
 
 export type Profile = {
@@ -157,11 +164,17 @@ export type Calculation =
       rebuildReadDrives: number;
       ureProbability: number;
       ureFatal: boolean;
-      /** Chance enough further drives fail during the rebuild to lose data. */
+      /** Waiting for a replacement drive before the rebuild can start. Zero with a hot spare. */
+      waitSeconds: number;
+      /** How long the array runs degraded: the wait plus the rebuild. */
+      degradedSeconds: number;
+      /** Share of each drive a ZFS resilver copies; null for other levels, which copy it all. */
+      resilverFraction: number | null;
+      /** Chance enough further drives fail while the array is degraded to lose data. */
       dataLossProbability: number;
       dataLossDetail: string;
       /**
-       * Chance further failures during the rebuild use up the remaining
+       * Chance further failures while degraded use up the remaining
        * redundancy without losing data. Null where the next failure is
        * already fatal.
        */
@@ -233,6 +246,8 @@ export function coerce(input: Inputs): Inputs {
     rebuildMBps: clamp(input.rebuildMBps, 1, 100_000),
     ureExponent: clampInt(input.ureExponent, 12, 20),
     afrPct: clamp(input.afrPct, 0, 20),
+    replaceHours: clamp(input.replaceHours, 0, 2000),
+    fillPct: clamp(input.fillPct, 1, 100),
     driveSize: Number.isFinite(input.driveSize) ? Math.max(0, input.driveSize) : 0,
   };
 }
@@ -553,7 +568,7 @@ export function atLeastFailures(n: number, k: number, p: number): number {
 }
 
 type RebuildExposure = {
-  /** Drives whose failure during the rebuild counts against this array. */
+  /** Drives whose failure while degraded counts against this array. */
   exposed: number;
   /** How many of those can still fail without losing data. */
   tolerance: number;
@@ -572,8 +587,8 @@ function rebuildExposure(level: RaidLevel, shape: Shape, active: number): Rebuil
         tolerance: left - 1,
         dataLossDetail:
           left === 1
-            ? "The remaining mirror is the only copy. If it fails during the rebuild, the pair is gone."
-            : `Data loss needs ${left === 2 ? "both remaining mirrors" : `all ${left} remaining mirrors`} to fail during the rebuild.`,
+            ? "The remaining mirror is the only copy. If it fails before the array is restored, the pair is gone."
+            : `Data loss needs ${left === 2 ? "both remaining mirrors" : `all ${left} remaining mirrors`} to fail while the array is degraded.`,
         scope: "",
       };
     }
@@ -584,7 +599,7 @@ function rebuildExposure(level: RaidLevel, shape: Shape, active: number): Rebuil
         dataLossDetail:
           mirrorWidth === 2
             ? "Only the mirror partner matters. A failure in any other group does not take the array down."
-            : "Both other members of the degraded mirror group would have to fail before the rebuild finishes.",
+            : "Both other members of the degraded mirror group would have to fail while the array is degraded.",
         scope: " in the degraded mirror group",
       };
     case "raid01": {
@@ -592,7 +607,7 @@ function rebuildExposure(level: RaidLevel, shape: Shape, active: number): Rebuil
       return {
         exposed: leg,
         tolerance: 0,
-        dataLossDetail: `Any of the ${leg} drives in the surviving stripe, failing during the rebuild, loses the array.`,
+        dataLossDetail: `Any of the ${leg} drives in the surviving stripe, failing while the array is degraded, loses the array.`,
         scope: "",
       };
     }
@@ -601,14 +616,14 @@ function rebuildExposure(level: RaidLevel, shape: Shape, active: number): Rebuil
       return {
         exposed: active - 1,
         tolerance: 0,
-        dataLossDetail: `Any of the other ${active - 1} drives failing during the rebuild loses the array.`,
+        dataLossDetail: `Any of the other ${active - 1} drives failing while the array is degraded loses the array.`,
         scope: "",
       };
     case "raid50":
       return {
         exposed: groupSize - 1,
         tolerance: 0,
-        dataLossDetail: `Any of the other ${groupSize - 1} drives in the degraded RAID 5 group, failing during the rebuild, loses the array.`,
+        dataLossDetail: `Any of the other ${groupSize - 1} drives in the degraded RAID 5 group, failing before it is restored, loses the array.`,
         scope: "",
       };
     case "raid6":
@@ -616,21 +631,21 @@ function rebuildExposure(level: RaidLevel, shape: Shape, active: number): Rebuil
       return {
         exposed: active - 1,
         tolerance: 1,
-        dataLossDetail: `Data loss needs 2 of the other ${active - 1} drives to fail before the rebuild finishes.`,
+        dataLossDetail: `Data loss needs 2 of the other ${active - 1} drives to fail while the array is degraded.`,
         scope: "",
       };
     case "raid60":
       return {
         exposed: groupSize - 1,
         tolerance: 1,
-        dataLossDetail: `Data loss needs 2 of the other ${groupSize - 1} drives in the degraded RAID 6 group to fail before the rebuild finishes.`,
+        dataLossDetail: `Data loss needs 2 of the other ${groupSize - 1} drives in the degraded RAID 6 group to fail while the array is degraded.`,
         scope: " in the degraded group",
       };
     case "raidz3":
       return {
         exposed: active - 1,
         tolerance: 2,
-        dataLossDetail: `Data loss needs 3 of the other ${active - 1} drives to fail before the rebuild finishes.`,
+        dataLossDetail: `Data loss needs 3 of the other ${active - 1} drives to fail while the array is degraded.`,
         scope: "",
       };
     default:
@@ -666,7 +681,7 @@ function rebuildFailureRisk(
   if (!(pEach > 0)) {
     return {
       dataLossProbability: 0,
-      dataLossDetail: "No annual failure rate is set, so drive-failure odds during the rebuild are not estimated.",
+      dataLossDetail: "No annual failure rate is set, so drive-failure odds while degraded are not estimated.",
       redundancyLossProbability: hasRedundancyFigure ? 0 : null,
       redundancyLossDetail: hasRedundancyFigure ? "Not estimated without an annual failure rate." : null,
     };
@@ -677,7 +692,7 @@ function rebuildFailureRisk(
     dataLossDetail: exposure.dataLossDetail,
     redundancyLossProbability: hasRedundancyFigure ? atLeastFailures(exposed, tolerance, pEach) : null,
     redundancyLossDetail: hasRedundancyFigure
-      ? `Chance ${more}${scope} before the rebuild finishes. The array stays up, but with no redundancy left, so a read error or one more failure would then lose data.`
+      ? `Chance ${more}${scope} while the array is degraded. It stays up, but with no redundancy left, so a read error or one more failure would then lose data.`
       : null,
   };
 }
@@ -731,12 +746,19 @@ export function calculate(raw: Inputs): Calculation {
     input.seqMBps,
   );
 
-  const rebuildReadBytes = shape.canRebuild ? shape.rebuildReadDrives * driveBytes : 0;
-  const rebuildSeconds = shape.canRebuild ? driveBytes / (input.rebuildMBps * 1_000_000) : 0;
+  // A ZFS resilver copies only stored data; other levels rebuild the whole drive.
+  const resilverFraction = zfs ? input.fillPct / 100 : null;
+  const rebuiltBytes = driveBytes * (resilverFraction ?? 1);
+  const rebuildReadBytes = shape.canRebuild ? shape.rebuildReadDrives * rebuiltBytes : 0;
+  const rebuildSeconds = shape.canRebuild ? rebuiltBytes / (input.rebuildMBps * 1_000_000) : 0;
   const ureProbability = shape.canRebuild
     ? ureChance(rebuildReadBytes * 8, input.ureExponent)
     : 0;
-  const pEach = shape.canRebuild ? (input.afrPct / 100) * (rebuildSeconds / YEAR_SECONDS) : 0;
+  // A hot spare starts rebuilding at once. Without one, the array waits
+  // degraded until someone swaps the drive, and that wait is exposure too.
+  const waitSeconds = shape.canRebuild && input.spares === 0 ? input.replaceHours * 3600 : 0;
+  const degradedSeconds = waitSeconds + rebuildSeconds;
+  const pEach = shape.canRebuild ? (input.afrPct / 100) * (degradedSeconds / YEAR_SECONDS) : 0;
   const risk = rebuildFailureRisk(input.level, shape, active, pEach);
 
   return {
@@ -758,6 +780,9 @@ export function calculate(raw: Inputs): Calculation {
     seqWriteMBps,
     rebuildSeconds,
     rebuildReadBytes,
+    waitSeconds,
+    degradedSeconds,
+    resilverFraction,
     ureProbability,
     ...risk,
     caution: cautionFor(input.level, shape, ureProbability, driveBytes),
@@ -925,9 +950,10 @@ export function formatDuration(seconds: number): string {
   if (seconds < 90) return `${Math.round(seconds)} sec`;
   const minutes = seconds / 60;
   if (minutes < 90) return `${Math.round(minutes)} min`;
+  const oneDecimal = new Intl.NumberFormat("en-US", { maximumFractionDigits: 1 });
   const hours = seconds / 3600;
-  if (hours < 36) return `${formatNumber(hours)} hr`;
-  return `${formatNumber(hours / 24)} days`;
+  if (hours < 36) return `${oneDecimal.format(hours)} hr`;
+  return `${oneDecimal.format(hours / 24)} days`;
 }
 
 export function formatChance(p: number): string {
