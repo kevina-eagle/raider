@@ -193,11 +193,53 @@ export type Calculation =
        */
       redundancyLossProbability: number | null;
       redundancyLossDetail: string | null;
+      /**
+       * Chance one drive too many fails while degraded and then a read error
+       * in the rest of the rebuild loses data. Null where a single read
+       * error already loses data (see ureProbability), or nothing rebuilds.
+       */
+      failureThenReadErrorProbability: number | null;
+      /**
+       * Like annualDataLossProbability, but also counting read errors during
+       * rebuilds at the drive's worst-case read-error spec.
+       */
+      annualDataLossWithReadErrorsProbability: number;
       caution: string | null;
       zfsFillBytes: number | null;
+      /** RAID-Z allocation padding for 128 KiB records on 4K sectors; null for other levels. */
+      zfsPaddingBytes: number | null;
+      /** Space ZFS holds back so a full pool can still be managed ("slop"); null for other levels. */
+      zfsSlopBytes: number | null;
     };
 
 const YEAR_SECONDS = 365.25 * 24 * 3600;
+
+const MIB = 1024 ** 2;
+const GIB = 1024 ** 3;
+
+/**
+ * Share of a RAID-Z vdev's raw space that holds data, as ZFS itself reports
+ * it: OpenZFS sizes a vdev by how a 128 KiB block lays out on it. On 4K
+ * sectors (ashift 12) that block is 32 data sectors; each row of the vdev
+ * adds `parity` sectors, and the allocation is rounded up to a multiple of
+ * parity + 1. The integer steps mirror vdev_raidz_asize and the deflate ratio.
+ */
+export function raidzDataFraction(width: number, parity: number): number {
+  const dataSectors = 32;
+  const perRow = width - parity;
+  if (perRow <= 0) return 0;
+  let sectors = dataSectors + parity * Math.ceil(dataSectors / perRow);
+  sectors = Math.ceil(sectors / (parity + 1)) * (parity + 1);
+  // Deflate ratio in 512-byte units, truncated as ZFS does.
+  const ratio = Math.floor(131072 / (sectors * 8));
+  return ratio / 512;
+}
+
+/** OpenZFS 2.1+ slop: 1/32 of the pool, at most 128 GiB, at least 128 MiB (or half a tiny pool). */
+export function zfsSlop(poolBytes: number): number {
+  const slop = Math.min(poolBytes / 32, 128 * GIB);
+  return Math.max(slop, Math.min(poolBytes / 2, 128 * MIB));
+}
 
 export function isLevel(value: unknown): value is RaidLevel {
   return typeof value === "string" && (LEVEL_ORDER as readonly string[]).includes(value);
@@ -740,12 +782,17 @@ export function calculate(raw: Inputs): Calculation {
   const shape = shaped.shape;
   const driveBytes = input.driveSize * UNIT_BYTES[input.driveUnit];
   const rawBytes = input.driveCount * driveBytes;
-  const usableBeforeReserve = shape.dataDrives * driveBytes;
+  const zfs = input.level === "raidz1" || input.level === "raidz2" || input.level === "raidz3";
+  const nominalDataBytes = shape.dataDrives * driveBytes;
+  // ZFS reports less than "data drives × size": allocation padding, then slop.
+  const zfsPoolBytes = zfs ? active * driveBytes * raidzDataFraction(active, shape.parityDrives) : null;
+  const zfsPaddingBytes = zfsPoolBytes === null ? null : Math.max(0, nominalDataBytes - zfsPoolBytes);
+  const zfsSlopBytes = zfsPoolBytes === null ? null : zfsSlop(zfsPoolBytes);
+  const usableBeforeReserve = zfsPoolBytes === null ? nominalDataBytes : zfsPoolBytes - (zfsSlopBytes ?? 0);
   const reserveBytes = usableBeforeReserve * (input.reservePct / 100);
   const usableBytes = usableBeforeReserve - reserveBytes;
   const protectionBytes = (shape.parityDrives + shape.mirrorDrives) * driveBytes;
   const spareBytes = input.spares * driveBytes;
-  const zfs = input.level === "raidz1" || input.level === "raidz2" || input.level === "raidz3";
   // Every RAID-Z block is spread across the whole vdev, so each random I/O
   // occupies all of its drives: a vdev gives about one drive's random IOPS.
   const readIops = (zfs ? 1 : active) * input.iops;
@@ -782,6 +829,38 @@ export function calculate(raw: Inputs): Calculation {
   const lossPerFailure = shape.canRebuild ? risk.dataLossProbability : 1;
   const annualDataLossProbability = 1 - Math.exp(-failuresPerYear * lossPerFailure);
 
+  // Where one read error is survivable, losing exactly the spare redundancy
+  // to further failures leaves the rest of the rebuild with none: a read
+  // error after that loses data. The failure lands anywhere in the degraded
+  // window, so on average the whole rebuild (if it lands in the wait) or
+  // half of it (if during the rebuild) is still to read. Parity levels then
+  // read one surviving drive fewer per failed drive; a mirror still reads
+  // its one remaining copy.
+  let failureThenReadErrorProbability: number | null = null;
+  if (shape.canRebuild && !shape.ureFatal && risk.redundancyLossProbability !== null && degradedSeconds > 0) {
+    const exactlyUsedUp = Math.max(0, risk.redundancyLossProbability - risk.dataLossProbability);
+    const tolerance = rebuildExposure(input.level, shape, active)?.tolerance ?? 0;
+    const readScale =
+      shape.parityDrives > 0 && shape.rebuildReadDrives > 0
+        ? Math.max(0, shape.rebuildReadDrives - tolerance) / shape.rebuildReadDrives
+        : 1;
+    const stillToRead = (waitSeconds + rebuildSeconds / 2) / degradedSeconds;
+    const ureAfter = ureChance(rebuildReadBytes * 8 * readScale * stillToRead, input.ureExponent);
+    failureThenReadErrorProbability = exactlyUsedUp * ureAfter;
+  }
+  // Per drive failure, data is lost to further failures, a fatal read error,
+  // or a failure followed by a read error.
+  const readErrorLoss = shape.canRebuild
+    ? shape.ureFatal
+      ? ureProbability
+      : (failureThenReadErrorProbability ?? 0)
+    : 0;
+  const lossPerFailureWithReadErrors = shape.canRebuild
+    ? 1 - (1 - risk.dataLossProbability) * (1 - readErrorLoss)
+    : 1;
+  const annualDataLossWithReadErrorsProbability =
+    1 - Math.exp(-failuresPerYear * lossPerFailureWithReadErrors);
+
   return {
     ok: true,
     active,
@@ -808,8 +887,12 @@ export function calculate(raw: Inputs): Calculation {
     resilverFraction,
     ureProbability,
     ...risk,
+    failureThenReadErrorProbability,
+    annualDataLossWithReadErrorsProbability,
     caution: cautionFor(input.level, shape, ureProbability, driveBytes),
     zfsFillBytes: zfs ? usableBytes * 0.8 : null,
+    zfsPaddingBytes,
+    zfsSlopBytes,
   };
 }
 

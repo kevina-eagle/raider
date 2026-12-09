@@ -5,6 +5,8 @@ import {
   calculate,
   formatChanceShort,
   formatDuration,
+  raidzDataFraction,
+  zfsSlop,
   convertSizeText,
   isSizeText,
   SIZE_INPUT_PATTERN,
@@ -299,6 +301,93 @@ describe("annual data loss", () => {
 
   it("is zero when the failure rate is zero", () => {
     assert.equal(ok({ level: "raid5", afrPct: 0 }).annualDataLossProbability, 0);
+  });
+});
+
+describe("ZFS usable space", () => {
+  it("matches how ZFS lays out a 128 KiB block on 4K sectors", () => {
+    // 6-wide RAID-Z2: 4 data columns divide 32 sectors evenly, no padding.
+    assert.equal(raidzDataFraction(6, 2), 341 / 512);
+    // 12-wide RAID-Z2: 32 + 8 parity = 40 sectors, padded to 42.
+    assert.equal(raidzDataFraction(12, 2), 390 / 512);
+    // 5-wide RAID-Z1: 32 + 8 = 40 sectors, already a multiple of 2.
+    assert.equal(raidzDataFraction(5, 1), 409 / 512);
+  });
+
+  it("caps the reserved slop at 128 GiB and keeps a 128 MiB floor", () => {
+    const GiB = 1024 ** 3;
+    assert.equal(zfsSlop(80 * TB), 128 * GiB);
+    assert.equal(zfsSlop(1 * TB), TB / 32);
+    assert.equal(zfsSlop(100 * 1024 ** 2), 50 * 1024 ** 2);
+  });
+
+  it("takes padding and slop off RAID-Z usable space", () => {
+    const calc = ok({ level: "raidz2" });
+    const pool = 12 * 8 * TB * (390 / 512);
+    assert.ok(Math.abs(calc.zfsPaddingBytes! - (10 * 8 * TB - pool)) < 1);
+    assert.equal(calc.zfsSlopBytes, 128 * 1024 ** 3);
+    assert.ok(Math.abs(calc.usableBeforeReserve - (pool - 128 * 1024 ** 3)) < 1);
+    assert.ok(calc.usableBytes < 10 * 8 * TB * 0.96);
+  });
+
+  it("still accounts for every raw byte", () => {
+    for (const level of ["raidz1", "raidz2", "raidz3"] as const) {
+      const calc = ok({ level, driveCount: 13, spares: 1, reservePct: 10 });
+      const parts =
+        calc.usableBytes +
+        calc.reserveBytes +
+        calc.protectionBytes +
+        calc.spareBytes +
+        calc.zfsPaddingBytes! +
+        calc.zfsSlopBytes!;
+      assert.ok(Math.abs(parts - calc.rawBytes) < 1, level);
+    }
+  });
+
+  it("leaves other levels as data drives × size", () => {
+    const calc = ok({ level: "raid6" });
+    assert.equal(calc.zfsPaddingBytes, null);
+    assert.equal(calc.usableBeforeReserve, 10 * 8 * TB);
+  });
+});
+
+describe("a further failure, then a read error", () => {
+  it("counts for RAID 6: redundancy used up, then an error in the rest of the rebuild", () => {
+    const calc = ok({ level: "raid6", replaceHours: 24 });
+    const exactly = calc.redundancyLossProbability! - calc.dataLossProbability;
+    const stillToRead = (calc.waitSeconds + calc.rebuildSeconds / 2) / calc.degradedSeconds;
+    // One surviving drive fewer to read: 10 of the 11.
+    const bits = calc.rebuildReadBytes * 8 * (10 / 11) * stillToRead;
+    const expected = exactly * (1 - Math.exp(-bits / 1e15));
+    assert.ok(Math.abs(calc.failureThenReadErrorProbability! - expected) < 1e-15);
+    assert.ok(calc.failureThenReadErrorProbability! > calc.dataLossProbability);
+  });
+
+  it("does not apply where one read error already loses data", () => {
+    assert.equal(ok({ level: "raid5" }).failureThenReadErrorProbability, null);
+    assert.equal(ok({ level: "raid0" }).failureThenReadErrorProbability, null);
+  });
+});
+
+describe("annual data loss including read errors", () => {
+  it("adds the fatal read-error chance for single parity", () => {
+    const calc = ok({ level: "raid5" });
+    const perFailure = 1 - (1 - calc.dataLossProbability) * (1 - calc.ureProbability);
+    const expected = 1 - Math.exp(-12 * 0.008 * perFailure);
+    assert.ok(Math.abs(calc.annualDataLossWithReadErrorsProbability - expected) < 1e-12);
+    assert.ok(calc.annualDataLossWithReadErrorsProbability > 100 * calc.annualDataLossProbability);
+  });
+
+  it("keeps dual parity far below single parity", () => {
+    const r5 = ok({ level: "raid5" }).annualDataLossWithReadErrorsProbability;
+    const r6 = ok({ level: "raid6" }).annualDataLossWithReadErrorsProbability;
+    assert.ok(r6 > ok({ level: "raid6" }).annualDataLossProbability);
+    assert.ok(r6 < r5 / 100);
+  });
+
+  it("changes nothing without redundancy", () => {
+    const calc = ok({ level: "raid0" });
+    assert.equal(calc.annualDataLossWithReadErrorsProbability, calc.annualDataLossProbability);
   });
 });
 
