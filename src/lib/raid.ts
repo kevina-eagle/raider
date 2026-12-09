@@ -306,7 +306,9 @@ function shapeOf(input: Inputs, active: number): { ok: false; reason: string } |
             ? "Survives 1 drive failure. The second failure loses the pair."
             : `Survives ${extra} drive failures. Every drive holds a full copy.`,
         canRebuild: true,
-        ureFatal: true,
+        // With 3+ copies, a block that fails to read during the rebuild can be
+        // read from another surviving copy instead.
+        ureFatal: extra === 1,
         rebuildReadDrives: 1,
       }),
     };
@@ -412,7 +414,8 @@ function shapeOf(input: Inputs, active: number): { ok: false; reason: string } |
             ? `Survives ${guaranteed} failure${guaranteed === 1 ? "" : "s"} for certain, and up to ${best} if no mirror group is lost entirely.`
             : `Survives ${guaranteed} drive failure${guaranteed === 1 ? "" : "s"}.`,
         canRebuild: true,
-        ureFatal: true,
+        // A 3-way group still has a second copy to read from after one failure.
+        ureFatal: width === 2,
         rebuildReadDrives: 1,
       }),
     };
@@ -438,7 +441,9 @@ function shapeOf(input: Inputs, active: number): { ok: false; reason: string } |
         faultSummary: `Survives 1 failure for certain. A second failure is fatal if it lands in the surviving stripe. Up to ${leg} failures can be tolerated if they all land in one stripe.`,
         canRebuild: true,
         ureFatal: true,
-        rebuildReadDrives: 1,
+        // One failure takes its whole stripe offline, so the rebuild re-copies
+        // every drive of the surviving stripe, not just one drive's worth.
+        rebuildReadDrives: leg,
       }),
     };
   }
@@ -615,7 +620,9 @@ function cautionFor(level: RaidLevel, shape: Shape, ure: number, driveBytes: num
     return "Rebuild copies the surviving mirror. A read error on that copy loses the data, because there is no extra parity to repair it.";
   }
   if (!shape.ureFatal && ure >= 0.25) {
-    return "A read error is fairly likely on a rebuild this large. The extra parity is what absorbs it, so the volume stays consistent.";
+    return shape.parityDrives > 0
+      ? "A read error is fairly likely on a rebuild this large. The extra parity is what absorbs it, so the volume stays consistent."
+      : "A read error is fairly likely on a rebuild this large. The extra mirror copy is what absorbs it, so the data stays intact.";
   }
   return null;
 }
@@ -877,15 +884,40 @@ export function survivesLabel(guaranteed: number, best: number): string {
   return guaranteed === 1 ? "1 drive" : `${guaranteed} drives`;
 }
 
+/**
+ * What the capacity field accepts while typing: up to 12 whole digits and 6
+ * decimals. Wide enough that any size converted between GB and PiB still fits,
+ * so a unit change never leaves a value the field (or a share link) rejects.
+ */
+export const SIZE_INPUT_PATTERN = /^\d{0,12}(\.\d{0,6})?$/;
+
+/** A complete capacity value: the typing pattern with at least one digit. */
+export function isSizeText(text: string): boolean {
+  return /^\d{1,12}(\.\d{1,6})?$/.test(text);
+}
+
 export function formatSizeInput(n: number): string {
   if (!Number.isFinite(n) || n <= 0) return "";
-  const rounded = Math.round(n * 10000) / 10000;
+  const rounded = Math.round(n * 1_000_000) / 1_000_000;
+  if (rounded <= 0) return "";
   return String(rounded);
 }
 
 export function convertSize(value: number, from: Unit, to: Unit): number {
   if (!(value > 0)) return 0;
   return (value * UNIT_BYTES[from]) / UNIT_BYTES[to];
+}
+
+/**
+ * The capacity text re-expressed in another unit, or null when the result
+ * would round to zero or not fit the field. Callers keep the old unit then,
+ * rather than silently losing the size.
+ */
+export function convertSizeText(text: string, from: Unit, to: Unit): string | null {
+  const size = Number(text);
+  if (!(size > 0) || from === to) return text;
+  const out = formatSizeInput(convertSize(size, from, to));
+  return out !== "" && isSizeText(out) ? out : null;
 }
 
 export function profileById(id: string): Profile | undefined {
