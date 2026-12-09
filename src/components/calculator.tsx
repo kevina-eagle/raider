@@ -639,6 +639,9 @@ function HeroFigures({ saved, calc }: { saved: Saved; calc: Extract<Calculation,
       </p>
       <p className="mt-2 text-sm text-subtle">
         {formula} of data
+        {calc.zfsPaddingBytes != null && calc.zfsSlopBytes != null
+          ? `, less ${formatBytes(calc.zfsPaddingBytes + calc.zfsSlopBytes, familyOf(saved.driveUnit))} ZFS overhead`
+          : ""}
         {calc.zfsFillBytes != null && saved.reservePct < 20
           ? `. At an 80% ZFS fill: ${formatBytes(calc.zfsFillBytes, familyOf(saved.driveUnit))}`
           : ""}
@@ -654,6 +657,12 @@ function CapacityBar({ calc, unit }: { calc: Extract<Calculation, { ok: true }>;
     { key: "usable", className: "bg-bar", bytes: calc.usableBytes, label: "Usable" },
     { key: "reserve", className: "bg-bar-soft", bytes: calc.reserveBytes, label: "Held back" },
     { key: "protection", className: "bg-bar-blue", bytes: calc.protectionBytes, label: "Parity / mirror" },
+    {
+      key: "zfs",
+      className: "bg-bar-soft",
+      bytes: (calc.zfsPaddingBytes ?? 0) + (calc.zfsSlopBytes ?? 0),
+      label: "ZFS padding and reserve",
+    },
     { key: "spare", className: "bg-bar-blue-soft", bytes: calc.spareBytes, label: "Hot spare" },
   ].filter((segment) => segment.bytes > 0);
 
@@ -854,6 +863,18 @@ function RiskCard({ saved, calc }: { saved: Saved; calc: Extract<Calculation, { 
               <dd className="mt-1 text-sm text-muted">{calc.redundancyLossDetail}</dd>
             </div>
           ) : null}
+          {calc.failureThenReadErrorProbability !== null ? (
+            <div>
+              <dt className="text-xs text-subtle">Another failure, then a read error</dt>
+              <dd className="mt-1 font-mono text-sm text-foreground tabular-nums">
+                {formatChance(calc.failureThenReadErrorProbability)}
+              </dd>
+              <dd className="mt-1 text-sm text-muted">
+                If the redundancy is used up, a read error in the rest of the rebuild has nothing left to repair it, so
+                it loses data.
+              </dd>
+            </div>
+          ) : null}
           <div>
             <dt className="text-xs text-subtle">Data loss from drive failures, per year</dt>
             <dd className="mt-1 font-mono text-sm text-foreground tabular-nums">
@@ -862,6 +883,16 @@ function RiskCard({ saved, calc }: { saved: Saved; calc: Extract<Calculation, { 
             <dd className="mt-1 text-sm text-muted">
               About {formatNumber(calc.active * (saved.afrPct / 100))} drive failures a year at this failure rate, each
               with the chance above of turning into data loss. Read errors are not included.
+            </dd>
+          </div>
+          <div>
+            <dt className="text-xs text-subtle">Including read errors, per year (worst case)</dt>
+            <dd className="mt-1 font-mono text-sm text-foreground tabular-nums">
+              {formatChance(calc.annualDataLossWithReadErrorsProbability)}
+            </dd>
+            <dd className="mt-1 text-sm text-muted">
+              Adds read errors during each rebuild at the drive&apos;s worst-case spec. Real drives usually do much
+              better, so treat this as an upper bound.
             </dd>
           </div>
         </dl>
@@ -949,7 +980,7 @@ function CompareCard({
       </div>
       <p className="mt-3 text-xs text-subtle">
         Loss / yr is the chance of losing data to drive failures in a year, with your failure rate, spares and
-        replacement time. Read errors during a rebuild add to it on RAID 5, RAID-Z1, RAID 01 and 2-way mirrors.
+        replacement time. It leaves out read errors during a rebuild; the rebuild risk card shows the figure with them.
       </p>
     </section>
   );
