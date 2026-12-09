@@ -1,0 +1,978 @@
+import { useEffect, useMemo, useState } from "react";
+import { AlertTriangle, Check, Copy, Minus, Plus } from "lucide-react";
+import {
+  LEVELS,
+  LEVEL_ORDER,
+  PROFILES,
+  calculate,
+  cellRole,
+  coerce,
+  compare,
+  convertSize,
+  familyOf,
+  formatBoth,
+  formatBytes,
+  formatChance,
+  formatDuration,
+  formatIops,
+  formatNumber,
+  formatPercent,
+  formatRate,
+  formatSizeInput,
+  groupOptions,
+  isLevel,
+  isUnit,
+  matchingProfile,
+  mirrorOptions,
+  profileById,
+  stripeRows,
+  summaryText,
+  survivesLabel,
+  type Calculation,
+  type Inputs,
+  type MirrorWidth,
+  type RaidLevel,
+  type Unit,
+} from "@/lib/raid";
+
+const STORAGE_KEY = "raid-calculator-v1";
+
+type Saved = {
+  level: RaidLevel;
+  driveCount: number;
+  sizeText: string;
+  driveUnit: Unit;
+  spares: number;
+  groups: number;
+  mirrorWidth: MirrorWidth;
+  reservePct: number;
+  iops: number;
+  seqMBps: number;
+  rebuildMBps: number;
+  ureExponent: number;
+  afrPct: number;
+};
+
+const DEFAULT_PROFILE = PROFILES[0];
+
+const DEFAULTS: Saved = {
+  level: "raid6",
+  driveCount: 12,
+  sizeText: "8",
+  driveUnit: "TB",
+  spares: 0,
+  groups: 2,
+  mirrorWidth: 2,
+  reservePct: 0,
+  iops: DEFAULT_PROFILE.iops,
+  seqMBps: DEFAULT_PROFILE.seqMBps,
+  rebuildMBps: DEFAULT_PROFILE.rebuildMBps,
+  ureExponent: DEFAULT_PROFILE.ureExponent,
+  afrPct: DEFAULT_PROFILE.afrPct,
+};
+
+const RESERVE_PRESETS = [0, 5, 10, 20];
+const URE_PRESETS = [14, 15, 16, 17];
+
+function toInputs(saved: Saved): Inputs {
+  const size = Number(saved.sizeText);
+  return {
+    level: saved.level,
+    driveCount: saved.driveCount,
+    driveSize: Number.isFinite(size) ? size : 0,
+    driveUnit: saved.driveUnit,
+    spares: saved.spares,
+    groups: saved.groups,
+    mirrorWidth: saved.mirrorWidth,
+    reservePct: saved.reservePct,
+    iops: saved.iops,
+    seqMBps: saved.seqMBps,
+    rebuildMBps: saved.rebuildMBps,
+    ureExponent: saved.ureExponent,
+    afrPct: saved.afrPct,
+  };
+}
+
+function loadSaved(): Saved | null {
+  try {
+    const raw = localStorage.getItem(STORAGE_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as Partial<Saved>;
+    if (!isLevel(parsed.level) || !isUnit(parsed.driveUnit)) return null;
+    if (typeof parsed.sizeText !== "string") return null;
+    return {
+      ...DEFAULTS,
+      ...parsed,
+      level: parsed.level,
+      driveUnit: parsed.driveUnit,
+      mirrorWidth: parsed.mirrorWidth === 3 ? 3 : 2,
+    };
+  } catch {
+    return null;
+  }
+}
+
+export function Calculator() {
+  const [saved, setSaved] = useState<Saved>(DEFAULTS);
+  const [hydrated, setHydrated] = useState(false);
+  const [copied, setCopied] = useState(false);
+  const [assumptionsOpen, setAssumptionsOpen] = useState(false);
+
+  useEffect(() => {
+    const stored = loadSaved();
+    if (stored) setSaved(stored);
+    setHydrated(true);
+  }, []);
+
+  useEffect(() => {
+    if (!hydrated) return;
+    localStorage.setItem(STORAGE_KEY, JSON.stringify(saved));
+  }, [saved, hydrated]);
+
+  const inputs = useMemo(() => toInputs(saved), [saved]);
+  const calc = useMemo(() => calculate(inputs), [inputs]);
+  const rows = useMemo(() => compare(inputs), [inputs]);
+  const active = saved.driveCount - saved.spares;
+  const profile = matchingProfile(inputs);
+
+  useEffect(() => {
+    const coerced = coerce(inputs);
+    setSaved((current) => {
+      if (
+        current.driveCount === coerced.driveCount &&
+        current.spares === coerced.spares &&
+        current.groups === coerced.groups &&
+        current.mirrorWidth === coerced.mirrorWidth
+      ) {
+        return current;
+      }
+      return {
+        ...current,
+        driveCount: coerced.driveCount,
+        spares: coerced.spares,
+        groups: coerced.groups,
+        mirrorWidth: coerced.mirrorWidth,
+      };
+    });
+  }, [inputs]);
+
+  function patch(partial: Partial<Saved>) {
+    setSaved((current) => ({ ...current, ...partial }));
+  }
+
+  function applyProfile(id: string) {
+    const driveProfile = profileById(id);
+    if (!driveProfile) return;
+    patch({
+      iops: driveProfile.iops,
+      seqMBps: driveProfile.seqMBps,
+      rebuildMBps: driveProfile.rebuildMBps,
+      ureExponent: driveProfile.ureExponent,
+      afrPct: driveProfile.afrPct,
+    });
+  }
+
+  function changeUnit(next: Unit) {
+    setSaved((current) => {
+      const size = Number(current.sizeText);
+      if (!(size > 0) || next === current.driveUnit) return { ...current, driveUnit: next };
+      return {
+        ...current,
+        driveUnit: next,
+        sizeText: formatSizeInput(convertSize(size, current.driveUnit, next)),
+      };
+    });
+  }
+
+  async function copySummary() {
+    const text = summaryText(inputs, calc);
+    try {
+      await navigator.clipboard.writeText(text);
+      setCopied(true);
+      window.setTimeout(() => setCopied(false), 1600);
+    } catch {
+      setCopied(false);
+    }
+  }
+
+  const mirrorChoices = mirrorOptions(active);
+  const nestedLevel = saved.level === "raid50" || saved.level === "raid60" ? saved.level : null;
+  const groupChoices = nestedLevel ? groupOptions(nestedLevel, active) : [];
+
+  return (
+    <div className="mx-auto flex w-full max-w-6xl flex-col gap-8 px-4 py-8 sm:px-6 sm:py-10">
+      <header className="flex items-end justify-between gap-4">
+        <div className="max-w-xl">
+          <h1 className="text-xl font-semibold tracking-tight text-foreground">RAID calculator</h1>
+          <p className="mt-1 text-sm text-muted">
+            Usable capacity, how many failures the set can take, and what a rebuild actually risks.
+          </p>
+        </div>
+        <button
+          type="button"
+          onClick={() => setSaved(DEFAULTS)}
+          className="motion h-11 shrink-0 rounded-md border border-line px-3 text-sm text-muted hover:border-line-strong hover:text-foreground"
+        >
+          Reset
+        </button>
+      </header>
+
+      <div className="grid items-start gap-6 lg:grid-cols-3">
+        <div className="flex flex-col gap-4 lg:col-span-1 lg:col-start-1">
+          <section className="rounded-xl border border-line bg-surface p-5">
+            <h2 className="text-sm font-medium text-foreground">Drives</h2>
+            <div className="mt-3 flex flex-col gap-4">
+              <Stepper
+                label="Drive count"
+                value={saved.driveCount}
+                min={1}
+                max={240}
+                onChange={(driveCount) => patch({ driveCount })}
+              />
+              <Stepper
+                label="Hot spares"
+                hint={`${active} active`}
+                value={saved.spares}
+                min={0}
+                max={Math.max(0, saved.driveCount - 1)}
+                onChange={(spares) => patch({ spares })}
+              />
+              <div>
+                <label htmlFor="drive-size" className="text-xs text-subtle">
+                  Capacity each
+                </label>
+                <div className="mt-2 flex gap-2">
+                  <input
+                    id="drive-size"
+                    inputMode="decimal"
+                    autoComplete="off"
+                    value={saved.sizeText}
+                    onChange={(event) => {
+                      const next = event.target.value;
+                      if (/^\d{0,4}(\.\d{0,4})?$/.test(next)) patch({ sizeText: next });
+                    }}
+                    className="h-11 min-w-0 flex-1 rounded-md border border-line bg-background px-3 font-mono text-sm text-foreground"
+                  />
+                  <label className="sr-only" htmlFor="drive-unit">
+                    Unit
+                  </label>
+                  <select
+                    id="drive-unit"
+                    value={saved.driveUnit}
+                    onChange={(event) => changeUnit(event.target.value as Unit)}
+                    className="h-11 rounded-md border border-line bg-background px-2 font-mono text-sm text-foreground"
+                  >
+                    {(["TB", "GB", "PB", "TiB", "GiB", "PiB"] as const).map((unit) => (
+                      <option key={unit} value={unit}>
+                        {unit}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              </div>
+            </div>
+          </section>
+
+          <section className="rounded-xl border border-line bg-surface p-5">
+            <h2 className="text-sm font-medium text-foreground">Layout</h2>
+            <div className="mt-3 grid grid-cols-2 gap-2">
+              {LEVEL_ORDER.map((level) => {
+                const selected = saved.level === level;
+                return (
+                  <button
+                    key={level}
+                    type="button"
+                    aria-pressed={selected}
+                    onClick={() => patch({ level })}
+                    className={
+                      "motion min-h-11 rounded-md border px-3 py-2 text-left " +
+                      (selected
+                        ? "border-line-strong bg-elevated text-foreground"
+                        : "border-line bg-background text-muted hover:border-line-strong hover:text-foreground")
+                    }
+                  >
+                    <span className="block text-sm font-medium">{LEVELS[level].name}</span>
+                    <span className="mt-0.5 block text-xs leading-snug text-subtle">{LEVELS[level].blurb}</span>
+                  </button>
+                );
+              })}
+            </div>
+
+            {saved.level === "raid10" ? (
+              <div className="mt-4">
+                <p className="text-xs text-subtle">Mirror width</p>
+                <div className="mt-2 flex gap-2">
+                  {([2, 3] as const).map((width) => {
+                    const enabled = mirrorChoices.includes(width);
+                    const selected = saved.mirrorWidth === width && enabled;
+                    return (
+                      <button
+                        key={width}
+                        type="button"
+                        disabled={!enabled}
+                        aria-pressed={selected}
+                        onClick={() => patch({ mirrorWidth: width })}
+                        className={
+                          "motion h-11 flex-1 rounded-md border px-3 text-sm disabled:cursor-not-allowed disabled:opacity-40 " +
+                          (selected
+                            ? "border-line-strong bg-elevated text-foreground"
+                            : "border-line bg-background text-muted hover:border-line-strong")
+                        }
+                      >
+                        {width}-way
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+            ) : null}
+
+            {nestedLevel && groupChoices.length > 0 ? (
+              <div className="mt-4">
+                <p className="text-xs text-subtle">Parity groups</p>
+                <div className="mt-2 flex flex-col gap-2">
+                  {groupChoices.map((groups) => {
+                    const selected = saved.groups === groups;
+                    return (
+                      <button
+                        key={groups}
+                        type="button"
+                        aria-pressed={selected}
+                        onClick={() => patch({ groups })}
+                        className={
+                          "motion h-11 rounded-md border px-3 text-left text-sm " +
+                          (selected
+                            ? "border-line-strong bg-elevated text-foreground"
+                            : "border-line bg-background text-muted hover:border-line-strong")
+                        }
+                      >
+                        {groups} groups of {active / groups}
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+            ) : null}
+          </section>
+
+          <section className="rounded-xl border border-line bg-surface p-5">
+            <h2 className="text-sm font-medium text-foreground">Drive profile</h2>
+            <p className="mt-1 text-xs text-subtle">Fills the performance and failure assumptions.</p>
+            <div className="mt-3 grid grid-cols-2 gap-2">
+              {PROFILES.map((item) => {
+                const selected = profile?.id === item.id;
+                return (
+                  <button
+                    key={item.id}
+                    type="button"
+                    aria-pressed={selected}
+                    onClick={() => applyProfile(item.id)}
+                    className={
+                      "motion min-h-11 rounded-md border px-3 py-2 text-left " +
+                      (selected
+                        ? "border-line-strong bg-elevated"
+                        : "border-line bg-background hover:border-line-strong")
+                    }
+                  >
+                    <span className="block text-sm text-foreground">{item.label}</span>
+                    <span className="block text-xs text-subtle">{item.detail}</span>
+                  </button>
+                );
+              })}
+            </div>
+
+            <button
+              type="button"
+              aria-expanded={assumptionsOpen}
+              onClick={() => setAssumptionsOpen((open) => !open)}
+              className="motion mt-4 h-11 w-full rounded-md border border-line text-sm text-muted hover:border-line-strong hover:text-foreground"
+            >
+              {assumptionsOpen ? "Hide assumptions" : "Edit assumptions"}
+            </button>
+
+            {assumptionsOpen ? (
+              <div className="mt-4 flex flex-col gap-4">
+                <NumberEdit
+                  id="iops"
+                  label="Random IOPS / drive"
+                  value={saved.iops}
+                  min={0}
+                  max={5_000_000}
+                  onChange={(iops) => patch({ iops })}
+                />
+                <NumberEdit
+                  id="seq"
+                  label="Sequential MB/s / drive"
+                  value={saved.seqMBps}
+                  min={1}
+                  max={100_000}
+                  onChange={(seqMBps) => patch({ seqMBps })}
+                />
+                <NumberEdit
+                  id="rebuild"
+                  label="Rebuild MB/s"
+                  value={saved.rebuildMBps}
+                  min={1}
+                  max={100_000}
+                  onChange={(rebuildMBps) => patch({ rebuildMBps })}
+                />
+                <div>
+                  <p className="text-xs text-subtle">Unrecoverable read error</p>
+                  <div className="mt-2 grid grid-cols-4 gap-2">
+                    {URE_PRESETS.map((exp) => {
+                      const selected = saved.ureExponent === exp;
+                      return (
+                        <button
+                          key={exp}
+                          type="button"
+                          aria-pressed={selected}
+                          onClick={() => patch({ ureExponent: exp })}
+                          className={
+                            "motion h-11 rounded-md border font-mono text-xs " +
+                            (selected
+                              ? "border-line-strong bg-elevated text-foreground"
+                              : "border-line bg-background text-muted")
+                          }
+                        >
+                          10^{exp}
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+                <NumberEdit
+                  id="afr"
+                  label="Annual failure rate %"
+                  value={saved.afrPct}
+                  min={0}
+                  max={20}
+                  decimals
+                  onChange={(afrPct) => patch({ afrPct })}
+                />
+                <div>
+                  <p className="text-xs text-subtle">Capacity held back</p>
+                  <div className="mt-2 grid grid-cols-4 gap-2">
+                    {RESERVE_PRESETS.map((pct) => {
+                      const selected = saved.reservePct === pct;
+                      return (
+                        <button
+                          key={pct}
+                          type="button"
+                          aria-pressed={selected}
+                          onClick={() => patch({ reservePct: pct })}
+                          className={
+                            "motion h-11 rounded-md border font-mono text-sm " +
+                            (selected
+                              ? "border-line-strong bg-elevated text-foreground"
+                              : "border-line bg-background text-muted")
+                          }
+                        >
+                          {pct}%
+                        </button>
+                      );
+                    })}
+                  </div>
+                  <p className="mt-2 text-xs text-subtle">5% is a typical ext reserve. 20% is a ZFS fill target.</p>
+                </div>
+              </div>
+            ) : null}
+          </section>
+        </div>
+
+        <div className="flex min-w-0 flex-col gap-4 lg:col-span-2 lg:col-start-2">
+          <ResultHero saved={saved} calc={calc} onCopy={copySummary} copied={copied} />
+          <CompareCard
+            rows={rows}
+            unit={saved.driveUnit}
+            selected={saved.level}
+            onPick={(level, groups, mirrorWidth) => patch({ level, groups, mirrorWidth })}
+          />
+          {calc.ok ? (
+            <>
+              <LayoutCard saved={saved} calc={calc} />
+              <PerformanceCard saved={saved} calc={calc} />
+              <RiskCard saved={saved} calc={calc} />
+            </>
+          ) : null}
+        </div>
+      </div>
+    </div>
+  );
+}
+
+function ResultHero({
+  saved,
+  calc,
+  onCopy,
+  copied,
+}: {
+  saved: Saved;
+  calc: Calculation;
+  onCopy: () => void;
+  copied: boolean;
+}) {
+  return (
+    <section className="rounded-xl border border-line bg-surface p-5" aria-live="polite">
+      <div className="flex items-center justify-between gap-3">
+        <h2 className="text-sm font-medium text-foreground">Usable</h2>
+        <button
+          type="button"
+          onClick={onCopy}
+          className="motion inline-flex h-11 shrink-0 items-center gap-2 rounded-md bg-accent px-3 text-sm font-medium text-accent-foreground hover:opacity-90"
+        >
+          {copied ? <Check className="size-4" aria-hidden="true" /> : <Copy className="size-4" aria-hidden="true" />}
+          {copied ? "Copied" : "Copy summary"}
+        </button>
+      </div>
+      {calc.ok ? (
+        <HeroFigures saved={saved} calc={calc} />
+      ) : (
+        <p className="mt-3 max-w-md text-sm text-muted">{calc.reason}</p>
+      )}
+
+      {calc.ok ? (
+        <>
+          <CapacityBar calc={calc} unit={saved.driveUnit} />
+          <dl className="mt-4 grid grid-cols-2 gap-3 sm:grid-cols-4">
+            <Stat label="Survives" value={survivesLabel(calc.guaranteedFaults, calc.bestCaseFaults)} />
+            <Stat label="Of raw" value={formatPercent(calc.efficiencyOfRaw)} />
+            <Stat label="Write penalty" value={`×${calc.writePenalty}`} />
+            <Stat
+              label="Rebuild"
+              value={calc.canRebuild ? formatDuration(calc.rebuildSeconds) : "None"}
+            />
+          </dl>
+          <p className="mt-4 text-sm text-muted">{calc.faultSummary}</p>
+        </>
+      ) : null}
+    </section>
+  );
+}
+
+function HeroFigures({ saved, calc }: { saved: Saved; calc: Extract<Calculation, { ok: true }> }) {
+  const usable = formatBoth(calc.usableBytes, saved.driveUnit);
+  const formula = `${formatNumber(calc.dataDrives)} × ${saved.sizeText || "0"} ${saved.driveUnit}`;
+  return (
+    <div className="mt-2">
+      <p className="font-mono text-3xl font-medium tracking-tight text-foreground tabular-nums">{usable.primary}</p>
+      <p className="mt-1 font-mono text-sm text-muted tabular-nums">
+        {usable.secondary}
+        {saved.reservePct > 0 ? ` after ${formatNumber(saved.reservePct)}% held back` : ""}
+      </p>
+      <p className="mt-2 text-sm text-subtle">
+        {formula} of data
+        {calc.zfsFillBytes != null && saved.reservePct < 20
+          ? `. At an 80% ZFS fill: ${formatBytes(calc.zfsFillBytes, familyOf(saved.driveUnit))}`
+          : ""}
+      </p>
+    </div>
+  );
+}
+
+function CapacityBar({ calc, unit }: { calc: Extract<Calculation, { ok: true }>; unit: Unit }) {
+  const total = calc.rawBytes || 1;
+  const family = familyOf(unit);
+  const segments = [
+    { key: "usable", className: "bg-foreground", bytes: calc.usableBytes, label: "Usable" },
+    { key: "reserve", className: "bg-subtle", bytes: calc.reserveBytes, label: "Held back" },
+    { key: "protection", className: "bg-parity", bytes: calc.protectionBytes, label: "Parity / mirror" },
+    { key: "spare", className: "bg-line-strong", bytes: calc.spareBytes, label: "Hot spare" },
+  ].filter((segment) => segment.bytes > 0);
+
+  return (
+    <div className="mt-5">
+      <div className="flex h-3 overflow-hidden rounded-full bg-elevated" aria-hidden="true">
+        {segments.map((segment) => (
+          <div
+            key={segment.key}
+            className={segment.className}
+            style={{ width: `${(segment.bytes / total) * 100}%` }}
+          />
+        ))}
+      </div>
+      <ul className="mt-3 flex flex-col gap-2">
+        {segments.map((segment) => (
+          <li key={segment.key} className="flex items-center justify-between gap-3 text-sm">
+            <span className="flex items-center gap-2 text-muted">
+              <span className={`h-2 w-2 rounded-full ${segment.className}`} aria-hidden="true" />
+              {segment.label}
+            </span>
+            <span className="font-mono text-foreground tabular-nums">{formatBytes(segment.bytes, family)}</span>
+          </li>
+        ))}
+        <li className="flex items-center justify-between gap-3 border-t border-line pt-2 text-sm">
+          <span className="text-muted">Raw installed</span>
+          <span className="font-mono text-foreground tabular-nums">{formatBytes(calc.rawBytes, family)}</span>
+        </li>
+      </ul>
+    </div>
+  );
+}
+
+function LayoutCard({ saved, calc }: { saved: Saved; calc: Extract<Calculation, { ok: true }> }) {
+  const showGrid = calc.active > 0 && calc.active <= 36;
+  const rows = stripeRows(saved.level, calc.active);
+
+  return (
+    <section className="rounded-xl border border-line bg-surface p-5">
+      <h2 className="text-sm font-medium text-foreground">Stripe map</h2>
+      <p className="mt-1 text-sm text-muted">{calc.arrangement}. Letters are one stripe cycle, not dedicated disks.</p>
+      {showGrid ? (
+        <div className="mt-4 max-w-full overflow-x-auto rounded-lg bg-background p-3">
+          <div className="flex w-max flex-col gap-1">
+            {Array.from({ length: rows }, (_, stripe) => (
+              <div key={stripe} className="flex gap-1">
+                {Array.from({ length: calc.active }, (_, drive) => {
+                  const role = cellRole(
+                    saved.level,
+                    drive,
+                    stripe,
+                    calc.active,
+                    calc.groups,
+                    calc.mirrorWidth,
+                  );
+                  const letter = roleLetter(role);
+                  return (
+                    <span
+                      key={drive}
+                      data-role={role}
+                      title={`Drive ${drive + 1}, ${roleName(role)}`}
+                      className="cell flex h-7 w-7 items-center justify-center rounded-sm font-mono text-xs"
+                    >
+                      {letter}
+                    </span>
+                  );
+                })}
+              </div>
+            ))}
+            {saved.spares > 0 ? (
+              <div className="mt-2 flex gap-1">
+                {Array.from({ length: saved.spares }, (_, index) => (
+                  <span
+                    key={index}
+                    data-role="spare"
+                    title="Hot spare"
+                    className="cell flex h-7 w-7 items-center justify-center rounded-sm font-mono text-xs"
+                  >
+                    S
+                  </span>
+                ))}
+              </div>
+            ) : null}
+          </div>
+        </div>
+      ) : (
+        <p className="mt-3 text-sm text-muted">Too many drives to draw one by one. The mix is in the bar above.</p>
+      )}
+      <p className="mt-3 text-xs text-subtle">
+        D data · P parity · Q second parity · R third parity · M mirror
+        {saved.spares > 0 ? " · S hot spare" : ""}
+      </p>
+    </section>
+  );
+}
+
+function PerformanceCard({
+  saved,
+  calc,
+}: {
+  saved: Saved;
+  calc: Extract<Calculation, { ok: true }>;
+}) {
+  const zfs = saved.level === "raidz1" || saved.level === "raidz2" || saved.level === "raidz3";
+  return (
+    <section className="rounded-xl border border-line bg-surface p-5">
+      <h2 className="text-sm font-medium text-foreground">Theoretical performance</h2>
+      <p className="mt-1 text-sm text-muted">
+        {formatIops(saved.iops)} random IOPS and {formatRate(saved.seqMBps)} sequential per drive. No controller limit.
+      </p>
+      <dl className="mt-4 grid grid-cols-2 gap-3">
+        <Stat label="Random read" value={`${formatIops(calc.readIops)} IOPS`} />
+        <Stat label="Random write" value={`${formatIops(calc.writeIops)} IOPS`} />
+        <Stat label="Sequential read" value={formatRate(calc.seqReadMBps)} />
+        <Stat label="Sequential write" value={formatRate(calc.seqWriteMBps)} />
+      </dl>
+      <p className="mt-4 text-xs leading-relaxed text-subtle">
+        Random writes divide by the penalty, so each host write becomes {calc.writePenalty} disk operation
+        {calc.writePenalty === 1 ? "" : "s"}. Sequential writes assume a full stripe, with no read-modify-write.
+        {saved.level === "jbod"
+          ? " JBOD numbers are aggregate. One sequential stream stays on a single disk."
+          : ""}
+        {zfs ? " ZFS stripe width varies per write, so this is the RAID 5/6 stand-in, not a ZFS iostat model." : ""}
+      </p>
+    </section>
+  );
+}
+
+function RiskCard({ saved, calc }: { saved: Saved; calc: Extract<Calculation, { ok: true }> }) {
+  return (
+    <section className="rounded-xl border border-line bg-surface p-5">
+      <h2 className="text-sm font-medium text-foreground">Rebuild risk</h2>
+      {calc.canRebuild ? (
+        <dl className="mt-4 flex flex-col gap-4">
+          <div>
+            <dt className="text-xs text-subtle">Time for one drive</dt>
+            <dd className="mt-1 font-mono text-sm text-foreground tabular-nums">
+              {formatDuration(calc.rebuildSeconds)} at {formatNumber(saved.rebuildMBps)} MB/s
+            </dd>
+            <dd className="mt-1 text-sm text-muted">
+              Reads {formatBytes(calc.rebuildReadBytes, familyOf(saved.driveUnit))} from{" "}
+              {calc.rebuildReadDrives === 1 ? "1 drive" : `${calc.rebuildReadDrives} drives`}.
+              {saved.level === "raid50" || saved.level === "raid60"
+                ? " Only the failed group is read."
+                : ""}
+            </dd>
+          </div>
+          <div>
+            <dt className="text-xs text-subtle">Unrecoverable read, 1 in 10^{saved.ureExponent} bits</dt>
+            <dd className="mt-1 font-mono text-sm text-foreground tabular-nums">
+              {formatChance(calc.ureProbability)}
+              <span className="ml-2 font-sans text-muted">
+                {calc.ureFatal ? "Can lose data" : "Repaired by extra parity"}
+              </span>
+            </dd>
+          </div>
+          <div>
+            <dt className="text-xs text-subtle">Another drive fails during the rebuild</dt>
+            <dd className="mt-1 font-mono text-sm text-foreground tabular-nums">
+              {formatChance(calc.extraFailureProbability)}
+            </dd>
+            <dd className="mt-1 text-sm text-muted">{calc.extraFailureDetail}</dd>
+          </div>
+        </dl>
+      ) : (
+        <p className="mt-3 text-sm text-muted">Nothing to rebuild. A failed drive takes its data with it.</p>
+      )}
+      {calc.caution ? (
+        <div className="mt-4 flex gap-3 rounded-lg border border-line bg-background p-3">
+          <AlertTriangle className="mt-0.5 size-4 shrink-0 text-warn" aria-hidden="true" />
+          <p className="text-sm text-muted">{calc.caution}</p>
+        </div>
+      ) : null}
+    </section>
+  );
+}
+
+function CompareCard({
+  rows,
+  unit,
+  selected,
+  onPick,
+}: {
+  rows: ReturnType<typeof compare>;
+  unit: Unit;
+  selected: RaidLevel;
+  onPick: (level: RaidLevel, groups: number, mirrorWidth: MirrorWidth) => void;
+}) {
+  return (
+    <section className="rounded-xl border border-line bg-surface p-5">
+      <h2 className="text-sm font-medium text-foreground">Same drives, other layouts</h2>
+      <p className="mt-1 text-sm text-muted">Usable space if you only change the RAID level.</p>
+      <div className="mt-4 grid grid-cols-4 gap-2 px-3 text-xs text-subtle">
+        <span>Level</span>
+        <span className="text-right">Usable</span>
+        <span className="text-right">Survives</span>
+        <span className="text-right">Of raw</span>
+      </div>
+      <div className="mt-1 flex flex-col gap-1">
+        {rows.map((row) => {
+          const current = row.level === selected;
+          const ok = row.calc.ok;
+          return (
+            <button
+              key={row.level}
+              type="button"
+              disabled={!ok}
+              aria-current={current ? "true" : undefined}
+              onClick={() => onPick(row.level, row.groups, row.mirrorWidth)}
+              className={
+                "motion grid min-h-11 grid-cols-4 items-center gap-2 rounded-md border px-3 py-2 text-left disabled:cursor-not-allowed " +
+                (current
+                  ? "border-line-strong bg-elevated"
+                  : "border-transparent hover:border-line hover:bg-background")
+              }
+            >
+              <span className="min-w-0">
+                <span className="block truncate text-sm text-foreground">{LEVELS[row.level].name}</span>
+                <span className="block truncate text-xs text-subtle">
+                  {ok ? row.calc.arrangement : row.calc.reason}
+                </span>
+              </span>
+              <span className="text-right font-mono text-sm text-foreground tabular-nums">
+                {ok ? formatBytes(row.calc.usableBytes, familyOf(unit)) : "—"}
+              </span>
+              <span className="text-right text-sm text-muted">
+                {ok ? survivesLabel(row.calc.guaranteedFaults, row.calc.bestCaseFaults) : "—"}
+              </span>
+              <span className="text-right font-mono text-sm text-muted tabular-nums">
+                {ok ? formatPercent(row.calc.efficiencyOfRaw) : "—"}
+              </span>
+            </button>
+          );
+        })}
+      </div>
+    </section>
+  );
+}
+
+function Stat({ label, value }: { label: string; value: string }) {
+  return (
+    <div className="rounded-lg bg-background px-3 py-2">
+      <dt className="text-xs text-subtle">{label}</dt>
+      <dd className="mt-1 font-mono text-sm text-foreground tabular-nums">{value}</dd>
+    </div>
+  );
+}
+
+function Stepper({
+  label,
+  hint,
+  value,
+  min,
+  max,
+  onChange,
+}: {
+  label: string;
+  hint?: string;
+  value: number;
+  min: number;
+  max: number;
+  onChange: (value: number) => void;
+}) {
+  const [text, setText] = useState(String(value));
+
+  useEffect(() => {
+    setText(String(value));
+  }, [value]);
+
+  function commit(raw: string) {
+    if (raw === "") {
+      onChange(min);
+      setText(String(min));
+      return;
+    }
+    const n = Number(raw);
+    const next = Number.isFinite(n) ? Math.min(max, Math.max(min, Math.round(n))) : min;
+    onChange(next);
+    setText(String(next));
+  }
+
+  return (
+    <div>
+      <div className="flex items-baseline justify-between gap-2">
+        <label className="text-xs text-subtle" htmlFor={`step-${label}`}>
+          {label}
+        </label>
+        {hint ? <span className="text-xs text-subtle">{hint}</span> : null}
+      </div>
+      <div className="mt-2 flex h-11 overflow-hidden rounded-md border border-line bg-background">
+        <button
+          type="button"
+          aria-label={`Decrease ${label}`}
+          disabled={value <= min}
+          onClick={() => onChange(Math.max(min, value - 1))}
+          className="motion flex w-11 items-center justify-center text-muted disabled:opacity-40 hover:text-foreground"
+        >
+          <Minus className="size-4" aria-hidden="true" />
+        </button>
+        <input
+          id={`step-${label}`}
+          inputMode="numeric"
+          autoComplete="off"
+          value={text}
+          onChange={(event) => {
+            const next = event.target.value;
+            if (!/^\d{0,3}$/.test(next)) return;
+            setText(next);
+            if (next === "") return;
+            const n = Number(next);
+            if (n >= min && n <= max) onChange(n);
+          }}
+          onBlur={() => commit(text)}
+          className="w-full bg-transparent text-center font-mono text-sm text-foreground outline-none"
+        />
+        <button
+          type="button"
+          aria-label={`Increase ${label}`}
+          disabled={value >= max}
+          onClick={() => onChange(Math.min(max, value + 1))}
+          className="motion flex w-11 items-center justify-center text-muted disabled:opacity-40 hover:text-foreground"
+        >
+          <Plus className="size-4" aria-hidden="true" />
+        </button>
+      </div>
+    </div>
+  );
+}
+
+function NumberEdit({
+  id,
+  label,
+  value,
+  min,
+  max,
+  decimals,
+  onChange,
+}: {
+  id: string;
+  label: string;
+  value: number;
+  min: number;
+  max: number;
+  decimals?: boolean;
+  onChange: (value: number) => void;
+}) {
+  const [text, setText] = useState(String(value));
+
+  useEffect(() => {
+    setText(String(value));
+  }, [value]);
+
+  return (
+    <div>
+      <label htmlFor={id} className="text-xs text-subtle">
+        {label}
+      </label>
+      <input
+        id={id}
+        inputMode={decimals ? "decimal" : "numeric"}
+        autoComplete="off"
+        value={text}
+        onChange={(event) => {
+          const next = event.target.value;
+          const ok = decimals ? /^\d{0,3}(\.\d{0,2})?$/.test(next) : /^\d{0,7}$/.test(next);
+          if (!ok) return;
+          setText(next);
+          if (next === "" || next === ".") return;
+          const n = Number(next);
+          if (n >= min && n <= max) onChange(n);
+        }}
+        onBlur={() => {
+          const n = Number(text);
+          const next = Number.isFinite(n) ? Math.min(max, Math.max(min, n)) : min;
+          onChange(next);
+          setText(String(next));
+        }}
+        className="mt-2 h-11 w-full rounded-md border border-line bg-background px-3 font-mono text-sm text-foreground"
+      />
+    </div>
+  );
+}
+
+function roleLetter(role: ReturnType<typeof cellRole>): string {
+  if (role === "parity") return "P";
+  if (role === "parity2") return "Q";
+  if (role === "parity3") return "R";
+  if (role === "mirror") return "M";
+  if (role === "spare") return "S";
+  return "D";
+}
+
+function roleName(role: ReturnType<typeof cellRole>): string {
+  if (role === "parity") return "parity";
+  if (role === "parity2") return "second parity";
+  if (role === "parity3") return "third parity";
+  if (role === "mirror") return "mirror";
+  if (role === "spare") return "hot spare";
+  return "data";
+}

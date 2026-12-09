@@ -1,0 +1,92 @@
+@import "tailwindcss";
+
+@theme {
+  --font-sans: "IBM Plex Sans", ui-sans-serif, system-ui, sans-serif;
+  --font-mono: "IBM Plex Mono", ui-monospace, "SFMono-Regular", monospace;
+
+  --color-background: #0c0e11;
+  --color-surface: #14181d;
+  --color-elevated: #1c2229;
+  --color-foreground: #e7eaee;
+  --color-muted: #a7b0ba;
+  --color-subtle: #8d97a2;
+  --color-line: #2a313a;
+  --color-line-strong: #3d4754;
+  --color-accent: #d7dde4;
+  --color-accent-foreground: #121418;
+  --color-parity: #7f97ab;
+  --color-warn: #d1b07a;
+  --color-ok: #8aa592;
+
+  --radius-sm: 0.5rem;
+  --radius-md: 0.75rem;
+  --radius-lg: 1.5rem;
+  --radius-xl: 2rem;
+}
+
+@layer base {
+  html {
+    color-scheme: dark;
+  }
+
+  body {
+    font-family: var(--font-sans);
+    background: var(--color-background);
+    color: var(--color-foreground);
+    line-height: 1.5;
+  }
+
+  button:not(:disabled),
+  [role="button"]:not(:disabled) {
+    cursor: pointer;
+  }
+
+  :focus-visible {
+    outline: 2px solid var(--color-accent);
+    outline-offset: 2px;
+  }
+}
+
+.motion {
+  transition-property: color, background-color, border-color, opacity, transform;
+  transition-duration: 150ms;
+  transition-timing-function: cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .motion {
+    transition: none;
+  }
+}
+
+.cell[data-role="data"] {
+  background: var(--color-elevated);
+  color: var(--color-foreground);
+}
+
+.cell[data-role="parity"] {
+  background: var(--color-parity);
+  color: var(--color-background);
+}
+
+.cell[data-role="parity2"] {
+  background: color-mix(in oklab, var(--color-parity) 62%, var(--color-background));
+  color: var(--color-foreground);
+}
+
+.cell[data-role="parity3"] {
+  background: color-mix(in oklab, var(--color-parity) 40%, var(--color-background));
+  color: var(--color-foreground);
+}
+
+.cell[data-role="mirror"] {
+  background: var(--color-background);
+  color: var(--color-muted);
+  box-shadow: inset 0 0 0 1px var(--color-line-strong);
+}
+
+.cell[data-role="spare"] {
+  background: var(--color-elevated);
+  color: var(--color-subtle);
+  box-shadow: inset 0 0 0 1px var(--color-line);
+}
