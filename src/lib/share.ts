@@ -15,18 +15,25 @@ export type Settings = {
   rebuildMBps: number;
   ureExponent: number;
   afrPct: number;
+  replaceHours: number;
+  fillPct: number;
 };
 
 type CoreFields = Pick<Settings, "level" | "driveCount" | "spares" | "sizeText" | "driveUnit">;
 
 /**
- * A decoded link. Links made before this format only hold the core fields;
- * the caller fills the rest from its own defaults.
+ * A decoded link. Links made before a setting existed don't carry it; the
+ * caller fills what is missing from its own defaults.
  */
 export type SharedSettings = CoreFields & Partial<Settings>;
 
-/** Bounds for the numeric fields after the core five, in token order. */
-const EXTRA_FIELDS = [
+type NumericKey = Exclude<keyof Settings, keyof CoreFields>;
+
+/**
+ * Bounds for the numeric fields after the core five, in token order. New
+ * fields only ever go on the end, so older links stay readable.
+ */
+const EXTRA_FIELDS: readonly { key: NumericKey; min: number; max: number; integer: boolean }[] = [
   { key: "groups", min: 2, max: 80, integer: true },
   { key: "mirrorWidth", min: 2, max: 3, integer: true },
   { key: "reservePct", min: 0, max: 90, integer: false },
@@ -35,9 +42,15 @@ const EXTRA_FIELDS = [
   { key: "rebuildMBps", min: 1, max: 100_000, integer: false },
   { key: "ureExponent", min: 12, max: 20, integer: true },
   { key: "afrPct", min: 0, max: 20, integer: false },
-] as const;
+  // Added after the first full-settings links.
+  { key: "replaceHours", min: 0, max: 2000, integer: false },
+  { key: "fillPct", min: 1, max: 100, integer: false },
+];
 
 const CORE_COUNT = 5;
+
+/** Field counts links have been written with: core only, then each extension. */
+const KNOWN_LENGTHS = [CORE_COUNT, CORE_COUNT + 8, CORE_COUNT + EXTRA_FIELDS.length];
 
 export function encodeShare(settings: Settings): string {
   const payload = [
@@ -60,7 +73,7 @@ export function decodeShare(token: string): SharedSettings | null {
     return null;
   }
   const parts = payload.split("|");
-  if (parts.length !== CORE_COUNT && parts.length !== CORE_COUNT + EXTRA_FIELDS.length) return null;
+  if (!KNOWN_LENGTHS.includes(parts.length)) return null;
 
   const [level, drives, spares, size, unit] = parts;
   const driveCount = Number(drives);
@@ -70,26 +83,16 @@ export function decodeShare(token: string): SharedSettings | null {
   if (!Number.isInteger(spareCount) || spareCount < 0 || spareCount >= driveCount) return null;
   if (!isSizeText(size)) return null;
   const shared: SharedSettings = { level, driveCount, spares: spareCount, sizeText: size, driveUnit: unit };
-  if (parts.length === CORE_COUNT) return shared;
 
-  const extras: Record<string, number> = {};
-  for (const [index, field] of EXTRA_FIELDS.entries()) {
+  const present = EXTRA_FIELDS.slice(0, parts.length - CORE_COUNT);
+  for (const [index, field] of present.entries()) {
     const text = parts[CORE_COUNT + index];
     if (!/^\d+(\.\d+)?$/.test(text)) return null;
     const value = Number(text);
     if (value < field.min || value > field.max) return null;
     if (field.integer && !Number.isInteger(value)) return null;
-    extras[field.key] = value;
+    if (field.key === "mirrorWidth") shared.mirrorWidth = value === 3 ? 3 : 2;
+    else shared[field.key] = value;
   }
-  return {
-    ...shared,
-    groups: extras.groups,
-    mirrorWidth: extras.mirrorWidth === 3 ? 3 : 2,
-    reservePct: extras.reservePct,
-    iops: extras.iops,
-    seqMBps: extras.seqMBps,
-    rebuildMBps: extras.rebuildMBps,
-    ureExponent: extras.ureExponent,
-    afrPct: extras.afrPct,
-  };
+  return shared;
 }

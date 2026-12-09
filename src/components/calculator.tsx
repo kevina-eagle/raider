@@ -56,7 +56,21 @@ const DEFAULTS: Saved = {
   rebuildMBps: DEFAULT_PROFILE.rebuildMBps,
   ureExponent: DEFAULT_PROFILE.ureExponent,
   afrPct: DEFAULT_PROFILE.afrPct,
+  replaceHours: 24,
+  fillPct: 50,
 };
+
+const REPLACE_PRESETS = [
+  { value: 4, label: "4 hr" },
+  { value: 24, label: "1 day" },
+  { value: 72, label: "3 days" },
+  { value: 168, label: "1 week" },
+];
+const FILL_PRESETS = [25, 50, 80, 100].map((pct) => ({ value: pct, label: `${pct}%` }));
+
+function isZfs(level: RaidLevel): boolean {
+  return level === "raidz1" || level === "raidz2" || level === "raidz3";
+}
 
 const RESERVE_PRESETS = [0, 5, 10, 20];
 const URE_PRESETS = [14, 15, 16, 17];
@@ -78,6 +92,8 @@ function toInputs(saved: Saved): Inputs {
     rebuildMBps: saved.rebuildMBps,
     ureExponent: saved.ureExponent,
     afrPct: saved.afrPct,
+    replaceHours: saved.replaceHours,
+    fillPct: saved.fillPct,
   };
 }
 
@@ -500,6 +516,26 @@ export function Calculator({ shared = null }: { shared?: SharedSettings | null }
                   decimals
                   onChange={(afrPct) => patch({ afrPct })}
                 />
+                <PresetPicker
+                  label="Time to replace a failed drive"
+                  options={REPLACE_PRESETS}
+                  value={saved.replaceHours}
+                  onPick={(replaceHours) => patch({ replaceHours })}
+                  note={
+                    saved.spares > 0
+                      ? "Not used now: a hot spare starts the rebuild at once."
+                      : "Until it is swapped, the array waits degraded. A hot spare skips this wait."
+                  }
+                />
+                {isZfs(saved.level) ? (
+                  <PresetPicker
+                    label="Pool fill"
+                    options={FILL_PRESETS}
+                    value={saved.fillPct}
+                    onPick={(fillPct) => patch({ fillPct })}
+                    note="A ZFS resilver copies only stored data, so a fuller pool takes longer to rebuild."
+                  />
+                ) : null}
                 <div>
                   <p className="text-xs text-subtle">Capacity held back</p>
                   <div className="mt-2 grid grid-cols-4 gap-2">
@@ -712,7 +748,7 @@ function PerformanceCard({
   saved: Saved;
   calc: Extract<Calculation, { ok: true }>;
 }) {
-  const zfs = saved.level === "raidz1" || saved.level === "raidz2" || saved.level === "raidz3";
+  const zfs = isZfs(saved.level);
   return (
     <section className="rounded-xl border border-line bg-surface p-5">
       <h2 className="text-sm font-medium text-foreground">Theoretical performance</h2>
@@ -756,6 +792,22 @@ function RiskCard({ saved, calc }: { saved: Saved; calc: Extract<Calculation, { 
                 : saved.level === "raid01"
                   ? " The whole failed stripe is re-copied, in parallel."
                   : ""}
+              {calc.resilverFraction != null
+                ? ` A resilver copies only stored data: ${formatNumber(calc.resilverFraction * 100)}% of each drive at this pool fill.`
+                : ""}
+            </dd>
+          </div>
+          <div>
+            <dt className="text-xs text-subtle">Time running degraded</dt>
+            <dd className="mt-1 font-mono text-sm text-foreground tabular-nums">
+              {formatDuration(calc.degradedSeconds)}
+            </dd>
+            <dd className="mt-1 text-sm text-muted">
+              {calc.waitSeconds > 0
+                ? `${formatDuration(calc.waitSeconds)} waiting for a replacement drive, then the rebuild. A hot spare would start it at once.`
+                : saved.spares > 0
+                  ? "A hot spare starts the rebuild at once, so the array is only degraded while it rebuilds."
+                  : "The replacement is assumed to be in at once, so the array is only degraded while it rebuilds."}
             </dd>
           </div>
           <div>
@@ -772,7 +824,7 @@ function RiskCard({ saved, calc }: { saved: Saved; calc: Extract<Calculation, { 
             </dd>
           </div>
           <div>
-            <dt className="text-xs text-subtle">Data lost to more failures during the rebuild</dt>
+            <dt className="text-xs text-subtle">Data lost to more failures while degraded</dt>
             <dd className="mt-1 font-mono text-sm text-foreground tabular-nums">
               {formatChance(calc.dataLossProbability)}
             </dd>
@@ -780,7 +832,7 @@ function RiskCard({ saved, calc }: { saved: Saved; calc: Extract<Calculation, { 
           </div>
           {calc.redundancyLossProbability != null ? (
             <div>
-              <dt className="text-xs text-subtle">Redundancy used up during the rebuild</dt>
+              <dt className="text-xs text-subtle">Redundancy used up while degraded</dt>
               <dd className="mt-1 font-mono text-sm text-foreground tabular-nums">
                 {formatChance(calc.redundancyLossProbability)}
               </dd>
@@ -860,6 +912,48 @@ function CompareCard({
         })}
       </div>
     </section>
+  );
+}
+
+function PresetPicker({
+  label,
+  options,
+  value,
+  onPick,
+  note,
+}: {
+  label: string;
+  options: { value: number; label: string }[];
+  value: number;
+  onPick: (value: number) => void;
+  note?: string;
+}) {
+  return (
+    <div>
+      <p className="text-xs text-subtle">{label}</p>
+      <div className="mt-2 grid grid-cols-4 gap-2">
+        {options.map((option) => {
+          const selected = value === option.value;
+          return (
+            <button
+              key={option.value}
+              type="button"
+              aria-pressed={selected}
+              onClick={() => onPick(option.value)}
+              className={
+                "motion h-11 rounded-md border font-mono text-sm " +
+                (selected
+                  ? "border-line-strong bg-elevated text-foreground"
+                  : "border-line bg-background text-muted")
+              }
+            >
+              {option.label}
+            </button>
+          );
+        })}
+      </div>
+      {note ? <p className="mt-2 text-xs text-subtle">{note}</p> : null}
+    </div>
   );
 }
 
