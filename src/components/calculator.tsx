@@ -8,7 +8,7 @@ import {
   cellRole,
   coerce,
   compare,
-  convertSize,
+  convertSizeText,
   familyOf,
   formatBoth,
   formatBytes,
@@ -18,11 +18,11 @@ import {
   formatNumber,
   formatPercent,
   formatRate,
-  formatSizeInput,
   isLevel,
   isUnit,
   matchingProfile,
   profileById,
+  SIZE_INPUT_PATTERN,
   stripeRows,
   survivesLabel,
   type Calculation,
@@ -31,27 +31,14 @@ import {
   type RaidLevel,
   type Unit,
 } from "@/lib/raid";
+import { encodeShare, type SharedSettings, type Settings } from "@/lib/share";
 
 const STORAGE_KEY = "raid-calculator-v1";
 const THEME_KEY = "raid-calculator-theme";
 
 type Theme = "dark" | "light";
 
-type Saved = {
-  level: RaidLevel;
-  driveCount: number;
-  sizeText: string;
-  driveUnit: Unit;
-  spares: number;
-  groups: number;
-  mirrorWidth: MirrorWidth;
-  reservePct: number;
-  iops: number;
-  seqMBps: number;
-  rebuildMBps: number;
-  ureExponent: number;
-  afrPct: number;
-};
+type Saved = Settings;
 
 const DEFAULT_PROFILE = PROFILES[0];
 
@@ -94,30 +81,6 @@ function toInputs(saved: Saved): Inputs {
   };
 }
 
-type ShareFields = Pick<Saved, "level" | "driveCount" | "spares" | "sizeText" | "driveUnit">;
-
-function encodeShare(saved: ShareFields): string {
-  const payload = [saved.level, saved.driveCount, saved.spares, saved.sizeText, saved.driveUnit].join("|");
-  return btoa(payload).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/g, "");
-}
-
-export function decodeShare(token: string): ShareFields | null {
-  try {
-    const pad = token.length % 4 === 0 ? "" : "=".repeat(4 - (token.length % 4));
-    const payload = atob(token.replace(/-/g, "+").replace(/_/g, "/") + pad);
-    const [level, drives, spares, size, unit] = payload.split("|");
-    const driveCount = Number(drives);
-    const spareCount = Number(spares);
-    if (!isLevel(level) || !isUnit(unit)) return null;
-    if (!Number.isInteger(driveCount) || driveCount < 1 || driveCount > 240) return null;
-    if (!Number.isInteger(spareCount) || spareCount < 0 || spareCount >= driveCount) return null;
-    if (!/^\d{1,4}(\.\d{1,4})?$/.test(size ?? "")) return null;
-    return { level, driveCount, spares: spareCount, sizeText: size, driveUnit: unit };
-  } catch {
-    return null;
-  }
-}
-
 let handoff: Saved | null = null;
 
 function loadSaved(): Saved | null {
@@ -139,7 +102,7 @@ function loadSaved(): Saved | null {
   }
 }
 
-export function Calculator({ shared = null }: { shared?: ShareFields | null }) {
+export function Calculator({ shared = null }: { shared?: SharedSettings | null }) {
   const router = useRouter();
   const initial = shared ? { ...DEFAULTS, ...shared } : (handoff ?? DEFAULTS);
   const [saved, setSaved] = useState<Saved>(initial);
@@ -290,13 +253,11 @@ export function Calculator({ shared = null }: { shared?: ShareFields | null }) {
 
   function changeUnit(next: Unit) {
     setSaved((current) => {
-      const size = Number(current.sizeText);
-      if (!(size > 0) || next === current.driveUnit) return { ...current, driveUnit: next };
-      return {
-        ...current,
-        driveUnit: next,
-        sizeText: formatSizeInput(convertSize(size, current.driveUnit, next)),
-      };
+      const sizeText = convertSizeText(current.sizeText, current.driveUnit, next);
+      // Too small (or too large) to show in the new unit: keep the old one
+      // rather than wiping the size.
+      if (sizeText === null) return current;
+      return { ...current, driveUnit: next, sizeText };
     });
   }
 
@@ -398,7 +359,7 @@ export function Calculator({ shared = null }: { shared?: ShareFields | null }) {
                     }}
                     onChange={(event) => {
                       const next = event.target.value;
-                      if (/^\d{0,4}(\.\d{0,4})?$/.test(next)) patch({ sizeText: next });
+                      if (SIZE_INPUT_PATTERN.test(next)) patch({ sizeText: next });
                     }}
                     className="h-full min-w-0 flex-1 bg-transparent px-3 font-mono text-sm leading-5 text-foreground outline-none"
                   />
@@ -792,7 +753,9 @@ function RiskCard({ saved, calc }: { saved: Saved; calc: Extract<Calculation, { 
               {calc.rebuildReadDrives === 1 ? "1 drive" : `${calc.rebuildReadDrives} drives`}.
               {saved.level === "raid50" || saved.level === "raid60"
                 ? " Only the failed group is read."
-                : ""}
+                : saved.level === "raid01"
+                  ? " The whole failed stripe is re-copied, in parallel."
+                  : ""}
             </dd>
           </div>
           <div>
@@ -800,7 +763,11 @@ function RiskCard({ saved, calc }: { saved: Saved; calc: Extract<Calculation, { 
             <dd className="mt-1 font-mono text-sm text-foreground tabular-nums">
               {formatChance(calc.ureProbability)}
               <span className="ml-2 font-sans text-muted">
-                {calc.ureFatal ? "Can lose data" : "Repaired by extra parity"}
+                {calc.ureFatal
+                  ? "Can lose data"
+                  : calc.parityDrives > 0
+                    ? "Repaired by extra parity"
+                    : "Read from another surviving copy"}
               </span>
             </dd>
           </div>

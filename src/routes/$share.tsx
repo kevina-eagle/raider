@@ -1,6 +1,7 @@
 import { useMemo } from "react";
 import { createFileRoute } from "@tanstack/react-router";
-import { Calculator, decodeShare } from "@/components/calculator";
+import { Calculator } from "@/components/calculator";
+import { decodeShare } from "@/lib/share";
 
 export const Route = createFileRoute("/$share")({
   component: SharePage,
