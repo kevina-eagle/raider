@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useId, useMemo, useRef, useState, type InputHTMLAttributes } from "react";
 import { useRouter } from "@tanstack/react-router";
 import { AlertTriangle, Check, ChevronDown, Link, Minus, Moon, Plus, Sun } from "lucide-react";
 import {
@@ -19,9 +19,11 @@ import {
   formatNumber,
   formatPercent,
   formatRate,
+  groupOptions,
   isLevel,
   isUnit,
   matchingProfile,
+  mirrorOptions,
   profileById,
   SIZE_INPUT_PATTERN,
   stripeRows,
@@ -81,13 +83,46 @@ function isZfs(level: RaidLevel): boolean {
   return level === "raidz1" || level === "raidz2" || level === "raidz3";
 }
 
+type LayoutChoice = {
+  kind: "groups" | "mirrors";
+  label: string;
+  options: { value: number; label: string }[];
+  value: number;
+};
+
+/** The group count (RAID 50/60) or mirror width (RAID 10) to offer, when there is a real choice. */
+function layoutChoiceFor(level: RaidLevel, active: number, effective: Inputs): LayoutChoice | null {
+  if (level === "raid10") {
+    const widths = mirrorOptions(active);
+    if (widths.length < 2) return null;
+    return {
+      kind: "mirrors",
+      label: "Copies of each drive",
+      options: widths.map((width) => ({ value: width, label: `${width}-way` })),
+      value: effective.mirrorWidth,
+    };
+  }
+  if (level === "raid50" || level === "raid60") {
+    const counts = groupOptions(level, active);
+    if (counts.length < 2) return null;
+    return {
+      kind: "groups",
+      label: `${level === "raid50" ? "RAID 5" : "RAID 6"} groups`,
+      options: counts.map((count) => ({ value: count, label: `${count} × ${active / count}` })),
+      value: effective.groups,
+    };
+  }
+  return null;
+}
+
 /** Level gets a little more room than the four figures beside it. */
 const COMPARE_COLUMNS =
   "grid-cols-[minmax(0,1.5fr)_repeat(3,minmax(0,1fr))] sm:grid-cols-[minmax(0,1.5fr)_repeat(4,minmax(0,1fr))]";
 
 const RESERVE_PRESETS = [0, 5, 10, 20];
 const URE_PRESETS = [14, 15, 16, 17];
-const INPUT_SETTLE_MS = 800;
+/** While a number is being typed, wait this long after the last key before updating results. */
+const TYPING_SETTLE_MS = 400;
 
 function toInputs(saved: Saved): Inputs {
   const size = Number(saved.sizeText);
@@ -111,8 +146,6 @@ function toInputs(saved: Saved): Inputs {
   };
 }
 
-let handoff: Saved | null = null;
-
 function loadSaved(): Saved | null {
   try {
     const raw = localStorage.getItem(STORAGE_KEY);
@@ -134,126 +167,44 @@ function loadSaved(): Saved | null {
 
 export function Calculator({ shared = null }: { shared?: SharedSettings | null }) {
   const router = useRouter();
-  const initial = shared ? { ...DEFAULTS, ...shared } : (handoff ?? DEFAULTS);
-  const [saved, setSaved] = useState<Saved>(initial);
+  // `saved` is what the user chose. A group count or mirror width that does
+  // not fit the current drive count stays as chosen; `calculate` uses the
+  // nearest layout that fits, and the choice comes back if the count does.
+  const [saved, setSaved] = useState<Saved>(DEFAULTS);
   const [hydrated, setHydrated] = useState(false);
-  const [copied, setCopied] = useState(false);
+  const [copyState, setCopyState] = useState<"idle" | "copied" | "failed">("idle");
+  const [failedLink, setFailedLink] = useState<string | null>(null);
+  const copyTimer = useRef<number | undefined>(undefined);
   const [theme, setTheme] = useState<Theme>("light");
   const [assumptionsOpen, setAssumptionsOpen] = useState(false);
-  const [settled, setSettled] = useState({
-    driveCount: initial.driveCount,
-    spares: initial.spares,
-    sizeText: initial.sizeText,
-  });
-  const [settleLive, setSettleLive] = useState(false);
-  const [flushId, setFlushId] = useState(0);
-  const editingRef = useRef(false);
-  const immediateRef = useRef(false);
 
   useEffect(() => {
-    if (shared) {
-      const next = { ...(loadSaved() ?? DEFAULTS), ...shared };
-      handoff = next;
-      localStorage.setItem(STORAGE_KEY, JSON.stringify(next));
-      void router.navigate({ to: "/", replace: true });
-      return;
-    }
-    const next = handoff ?? loadSaved();
-    if (next) {
-      setSaved(next);
-      setSettled({
-        driveCount: next.driveCount,
-        spares: next.spares,
-        sizeText: next.sizeText,
-      });
-    }
+    const stored = loadSaved();
+    const next = shared ? { ...(stored ?? DEFAULTS), ...shared } : (stored ?? DEFAULTS);
+    setSaved(next);
     setHydrated(true);
     setTheme(document.documentElement.getAttribute("data-theme") === "dark" ? "dark" : "light");
-    const clear = window.setTimeout(() => {
-      handoff = null;
-    }, 0);
-    return () => window.clearTimeout(clear);
+    if (shared) {
+      // Keep the shared settings, then drop the token from the address bar.
+      localStorage.setItem(STORAGE_KEY, JSON.stringify(next));
+      void router.navigate({ to: "/", replace: true });
+    }
   }, [shared, router]);
 
   useEffect(() => {
-    if (!hydrated || handoff) return;
+    if (!hydrated) return;
     localStorage.setItem(STORAGE_KEY, JSON.stringify(saved));
   }, [saved, hydrated]);
 
-  useEffect(() => {
-    if (!hydrated) return;
-    const apply = () => {
-      const next = {
-        driveCount: saved.driveCount,
-        spares: saved.spares,
-        sizeText: saved.sizeText,
-      };
-      if (editingRef.current && !calculate(toInputs({ ...saved, ...next })).ok) return;
-      setSettled(next);
-    };
-    if (!settleLive || immediateRef.current) {
-      immediateRef.current = false;
-      apply();
-      if (!settleLive) setSettleLive(true);
-      return;
-    }
-    const id = window.setTimeout(apply, INPUT_SETTLE_MS);
-    return () => window.clearTimeout(id);
-  }, [
-    saved.driveCount,
-    saved.spares,
-    saved.sizeText,
-    saved.level,
-    saved.groups,
-    saved.mirrorWidth,
-    saved.driveUnit,
-    saved.reservePct,
-    hydrated,
-    settleLive,
-    flushId,
-  ]);
+  useEffect(() => () => window.clearTimeout(copyTimer.current), []);
 
-  function requestFlush() {
-    immediateRef.current = true;
-    setFlushId((n) => n + 1);
-  }
-
-  const live = useMemo(() => toInputs(saved), [saved]);
-  const inputs = useMemo(
-    () =>
-      toInputs({
-        ...saved,
-        driveCount: settled.driveCount,
-        spares: settled.spares,
-        sizeText: settled.sizeText,
-      }),
-    [saved, settled],
-  );
+  const inputs = useMemo(() => toInputs(saved), [saved]);
+  const effective = useMemo(() => coerce(inputs), [inputs]);
   const calc = useMemo(() => calculate(inputs), [inputs]);
   const rows = useMemo(() => compare(inputs), [inputs]);
-  const active = saved.driveCount - saved.spares;
-  const profile = matchingProfile(live);
-
-  useEffect(() => {
-    setSaved((current) => {
-      const coerced = coerce(toInputs(current));
-      if (
-        current.driveCount === coerced.driveCount &&
-        current.spares === coerced.spares &&
-        current.groups === coerced.groups &&
-        current.mirrorWidth === coerced.mirrorWidth
-      ) {
-        return current;
-      }
-      return {
-        ...current,
-        driveCount: coerced.driveCount,
-        spares: coerced.spares,
-        groups: coerced.groups,
-        mirrorWidth: coerced.mirrorWidth,
-      };
-    });
-  }, [live]);
+  const active = effective.driveCount - effective.spares;
+  const profile = matchingProfile(inputs);
+  const layoutChoice = layoutChoiceFor(saved.level, active, effective);
 
   function toggleTheme() {
     const next: Theme = theme === "light" ? "dark" : "light";
@@ -292,14 +243,27 @@ export function Calculator({ shared = null }: { shared?: SharedSettings | null }
   }
 
   async function copyLink() {
+    // Share the layout on screen, not a group count that does not fit.
+    const token = encodeShare({
+      ...saved,
+      driveCount: effective.driveCount,
+      spares: effective.spares,
+      groups: effective.groups,
+      mirrorWidth: effective.mirrorWidth,
+    });
+    const href = router.buildLocation({ to: "/$share", params: { share: token } }).href;
+    const url = new URL(href, window.location.origin).href;
+    window.clearTimeout(copyTimer.current);
     try {
-      const token = encodeShare(saved);
-      const href = router.buildLocation({ to: "/$share", params: { share: token } }).href;
-      await navigator.clipboard.writeText(new URL(href, window.location.origin).href);
-      setCopied(true);
-      window.setTimeout(() => setCopied(false), 1600);
+      await navigator.clipboard.writeText(url);
+      setFailedLink(null);
+      setCopyState("copied");
+      copyTimer.current = window.setTimeout(() => setCopyState("idle"), 1600);
     } catch {
-      setCopied(false);
+      // No clipboard access (an http page, or permission refused): show the
+      // link so it can be copied by hand.
+      setFailedLink(url);
+      setCopyState("failed");
     }
   }
 
@@ -336,8 +300,15 @@ export function Calculator({ shared = null }: { shared?: SharedSettings | null }
         </div>
       </header>
 
-      <div className="flex flex-col gap-4">
-          <ResultHero saved={saved} calc={calc} onCopy={copyLink} copied={copied} />
+      {/* Hidden until saved settings load, so the defaults never flash first. */}
+      <div className={"flex flex-col gap-4" + (hydrated ? "" : " invisible")} aria-busy={!hydrated}>
+          <ResultHero
+            saved={saved}
+            calc={calc}
+            onCopy={copyLink}
+            copyState={copyState}
+            failedLink={failedLink}
+          />
           <section className="rounded-xl border border-line bg-surface p-5">
             <h2 className="text-sm font-medium text-foreground">Drives</h2>
             <div className="mt-3 grid items-start gap-4 md:grid-cols-3">
@@ -346,14 +317,14 @@ export function Calculator({ shared = null }: { shared?: SharedSettings | null }
                 value={saved.driveCount}
                 min={1}
                 max={240}
-                onEditing={(editing) => {
-                  editingRef.current = editing;
-                }}
-                onChange={(driveCount, immediate) => {
-                  if (immediate) editingRef.current = false;
-                  patch({ driveCount });
-                  if (immediate) requestFlush();
-                }}
+                onChange={(driveCount) =>
+                  // Spares must leave at least one active drive.
+                  setSaved((current) => ({
+                    ...current,
+                    driveCount,
+                    spares: Math.min(current.spares, Math.max(0, driveCount - 1)),
+                  }))
+                }
               />
               <Stepper
                 label="Hot spares"
@@ -361,36 +332,19 @@ export function Calculator({ shared = null }: { shared?: SharedSettings | null }
                 value={saved.spares}
                 min={0}
                 max={Math.max(0, saved.driveCount - 1)}
-                onEditing={(editing) => {
-                  editingRef.current = editing;
-                }}
-                onChange={(spares, immediate) => {
-                  if (immediate) editingRef.current = false;
-                  patch({ spares });
-                  if (immediate) requestFlush();
-                }}
+                onChange={(spares) => patch({ spares })}
               />
               <div className="min-w-0">
                 <label htmlFor="drive-size" className="flex h-5 items-center text-xs text-subtle">
                   Capacity each
                 </label>
                 <div className="mt-2 flex h-11 overflow-hidden rounded-md border border-line bg-background">
-                  <input
+                  <DraftInput
                     id="drive-size"
                     inputMode="decimal"
-                    autoComplete="off"
                     value={saved.sizeText}
-                    onFocus={() => {
-                      editingRef.current = true;
-                    }}
-                    onBlur={() => {
-                      editingRef.current = false;
-                      requestFlush();
-                    }}
-                    onChange={(event) => {
-                      const next = event.target.value;
-                      if (SIZE_INPUT_PATTERN.test(next)) patch({ sizeText: next });
-                    }}
+                    allow={(next) => SIZE_INPUT_PATTERN.test(next)}
+                    onCommit={(sizeText) => patch({ sizeText })}
                     className="h-full min-w-0 flex-1 bg-transparent px-3 font-mono text-sm leading-5 text-foreground outline-none"
                   />
                   <label className="sr-only" htmlFor="drive-unit">
@@ -400,10 +354,7 @@ export function Calculator({ shared = null }: { shared?: SharedSettings | null }
                     <select
                       id="drive-unit"
                       value={saved.driveUnit}
-                      onChange={(event) => {
-                        changeUnit(event.target.value as Unit);
-                        requestFlush();
-                      }}
+                      onChange={(event) => changeUnit(event.target.value as Unit)}
                       className="h-full appearance-none bg-transparent py-0 pr-8 pl-3 font-mono text-sm leading-5 text-foreground outline-none"
                     >
                       {(["TB", "GB", "PB", "TiB", "GiB", "PiB"] as const).map((unit) => (
@@ -420,6 +371,18 @@ export function Calculator({ shared = null }: { shared?: SharedSettings | null }
                 </div>
               </div>
             </div>
+            {layoutChoice ? (
+              <div className="mt-4">
+                <ChoiceRow
+                  label={layoutChoice.label}
+                  options={layoutChoice.options}
+                  value={layoutChoice.value}
+                  onPick={(value) =>
+                    patch(layoutChoice.kind === "groups" ? { groups: value } : { mirrorWidth: value as MirrorWidth })
+                  }
+                />
+              </div>
+            ) : null}
           </section>
 
           <CompareCard
@@ -598,12 +561,14 @@ function ResultHero({
   saved,
   calc,
   onCopy,
-  copied,
+  copyState,
+  failedLink,
 }: {
   saved: Saved;
   calc: Calculation;
   onCopy: () => void;
-  copied: boolean;
+  copyState: "idle" | "copied" | "failed";
+  failedLink: string | null;
 }) {
   return (
     <section className="rounded-xl border border-line bg-surface p-5" aria-live="polite">
@@ -614,10 +579,29 @@ function ResultHero({
           onClick={onCopy}
           className="motion inline-flex h-11 shrink-0 items-center gap-2 rounded-md bg-accent px-3 text-sm font-medium text-accent-foreground hover:opacity-90"
         >
-          {copied ? <Check className="size-4" aria-hidden="true" /> : <Link className="size-4" aria-hidden="true" />}
-          {copied ? "Copied" : "Copy link"}
+          {copyState === "copied" ? (
+            <Check className="size-4" aria-hidden="true" />
+          ) : (
+            <Link className="size-4" aria-hidden="true" />
+          )}
+          {copyState === "copied" ? "Copied" : "Copy link"}
         </button>
       </div>
+      {copyState === "failed" && failedLink ? (
+        <div className="mt-3 rounded-lg border border-line bg-background p-3">
+          <p className="flex items-center gap-2 text-sm text-muted">
+            <AlertTriangle className="size-4 shrink-0 text-warn" aria-hidden="true" />
+            This browser would not let the page copy. Copy the link yourself:
+          </p>
+          <input
+            readOnly
+            aria-label="Share link"
+            value={failedLink}
+            onFocus={(event) => event.currentTarget.select()}
+            className="mt-2 h-11 w-full rounded-md border border-line bg-surface px-3 font-mono text-xs text-foreground"
+          />
+        </div>
+      ) : null}
       {calc.ok ? (
         <HeroFigures saved={saved} calc={calc} />
       ) : (
@@ -1013,6 +997,100 @@ function PresetPicker({
   );
 }
 
+/** Like PresetPicker, but wraps for any number of options. */
+function ChoiceRow({
+  label,
+  options,
+  value,
+  onPick,
+}: {
+  label: string;
+  options: { value: number; label: string }[];
+  value: number;
+  onPick: (value: number) => void;
+}) {
+  return (
+    <div role="group" aria-label={label}>
+      <p className="text-xs text-subtle">{label}</p>
+      <div className="mt-2 flex flex-wrap gap-2">
+        {options.map((option) => {
+          const selected = value === option.value;
+          return (
+            <button
+              key={option.value}
+              type="button"
+              aria-pressed={selected}
+              onClick={() => onPick(option.value)}
+              className={
+                "motion h-11 min-w-16 rounded-md border px-3 font-mono text-sm " +
+                (selected
+                  ? "border-line-strong bg-elevated text-foreground"
+                  : "border-line bg-background text-muted hover:border-line-strong")
+              }
+            >
+              {option.label}
+            </button>
+          );
+        })}
+      </div>
+    </div>
+  );
+}
+
+/**
+ * A text box that holds its own text while typed in, and passes it on after a
+ * short pause, on Enter, or when it loses focus.
+ */
+function DraftInput({
+  value,
+  allow,
+  onCommit,
+  ...rest
+}: {
+  value: string;
+  allow: (text: string) => boolean;
+  onCommit: (text: string) => void;
+} & Omit<InputHTMLAttributes<HTMLInputElement>, "value" | "onChange">) {
+  const [text, setText] = useState(value);
+  const focused = useRef(false);
+  const timer = useRef<number | undefined>(undefined);
+
+  useEffect(() => {
+    if (!focused.current) setText(value);
+  }, [value]);
+  useEffect(() => () => window.clearTimeout(timer.current), []);
+
+  function commit(next: string) {
+    window.clearTimeout(timer.current);
+    onCommit(next);
+  }
+
+  return (
+    <input
+      {...rest}
+      autoComplete="off"
+      value={text}
+      onFocus={() => {
+        focused.current = true;
+      }}
+      onBlur={() => {
+        focused.current = false;
+        commit(text);
+      }}
+      onKeyDown={(event) => {
+        if (event.key === "Enter") commit(text);
+      }}
+      onChange={(event) => {
+        const next = event.target.value;
+        if (!allow(next)) return;
+        setText(next);
+        window.clearTimeout(timer.current);
+        timer.current = window.setTimeout(() => onCommit(next), TYPING_SETTLE_MS);
+      }}
+    />
+  );
+}
+
 function Stat({ label, value }: { label: string; value: string }) {
   return (
     <div className="rounded-lg bg-background px-3 py-2">
@@ -1029,33 +1107,34 @@ function Stepper({
   min,
   max,
   onChange,
-  onEditing,
 }: {
   label: string;
   hint?: string;
   value: number;
   min: number;
   max: number;
-  onChange: (value: number, immediate?: boolean) => void;
-  onEditing?: (editing: boolean) => void;
+  onChange: (value: number) => void;
 }) {
+  const id = useId();
   const [text, setText] = useState(String(value));
   const focused = useRef(false);
+  const timer = useRef<number | undefined>(undefined);
 
   useEffect(() => {
     if (focused.current) return;
     setText(String(value));
   }, [value]);
+  useEffect(() => () => window.clearTimeout(timer.current), []);
 
-  function commit(raw: string, immediate: boolean) {
-    if (raw === "") {
-      onChange(min, immediate);
-      setText(String(min));
-      return;
-    }
+  function send(next: number) {
+    window.clearTimeout(timer.current);
+    if (next !== value) onChange(next);
+  }
+
+  function commit(raw: string) {
     const n = Number(raw);
-    const next = Number.isFinite(n) ? Math.min(max, Math.max(min, Math.round(n))) : min;
-    onChange(next, immediate);
+    const next = raw !== "" && Number.isFinite(n) ? Math.min(max, Math.max(min, Math.round(n))) : min;
+    send(next);
     setText(String(next));
   }
 
@@ -1063,14 +1142,14 @@ function Stepper({
     const parsed = Number(text);
     const base = text !== "" && Number.isFinite(parsed) ? parsed : value;
     const next = Math.min(max, Math.max(min, Math.round(base + delta)));
-    onChange(next, true);
+    send(next);
     setText(String(next));
   }
 
   return (
     <div>
       <div className="flex h-5 items-center justify-between gap-2">
-        <label className="text-xs text-subtle" htmlFor={`step-${label}`}>
+        <label className="text-xs text-subtle" htmlFor={id}>
           {label}
         </label>
         {hint ? <span className="shrink-0 text-xs text-subtle">{hint}</span> : null}
@@ -1086,26 +1165,30 @@ function Stepper({
           <Minus className="size-4" aria-hidden="true" />
         </button>
         <input
-          id={`step-${label}`}
+          id={id}
           inputMode="numeric"
           autoComplete="off"
           value={text}
           onFocus={() => {
             focused.current = true;
-            onEditing?.(true);
           }}
           onBlur={() => {
             focused.current = false;
-            onEditing?.(false);
-            commit(text, true);
+            commit(text);
+          }}
+          onKeyDown={(event) => {
+            if (event.key === "Enter") commit(text);
           }}
           onChange={(event) => {
             const next = event.target.value;
             if (!/^\d{0,3}$/.test(next)) return;
             setText(next);
-            if (next === "") return;
+            window.clearTimeout(timer.current);
             const n = Number(next);
-            if (n >= min && n <= max) onChange(n);
+            // Wait for a pause so "12" doesn't briefly calculate a 1-drive array.
+            if (next !== "" && n >= min && n <= max) {
+              timer.current = window.setTimeout(() => onChange(n), TYPING_SETTLE_MS);
+            }
           }}
           className="h-full w-full bg-transparent p-0 text-center font-mono text-sm leading-5 text-foreground outline-none"
         />
