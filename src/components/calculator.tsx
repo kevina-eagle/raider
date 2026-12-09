@@ -726,12 +726,12 @@ function PerformanceCard({
         <Stat label="Sequential write" value={formatRate(calc.seqWriteMBps)} />
       </dl>
       <p className="mt-4 text-xs leading-relaxed text-subtle">
-        Random writes divide by the penalty, so each host write becomes {calc.writePenalty} disk operation
-        {calc.writePenalty === 1 ? "" : "s"}. Sequential writes assume a full stripe, with no read-modify-write.
+        {zfs
+          ? "A RAID-Z vdev gives about one drive's random IOPS, because every block is spread across all of its drives. Writes are always full-stripe, so there is no read-modify-write penalty. For more random IOPS, a pool stripes several vdevs."
+          : `Random writes divide by the penalty, so each host write becomes ${calc.writePenalty} disk operation${calc.writePenalty === 1 ? "" : "s"}. Sequential writes assume a full stripe, with no read-modify-write.`}
         {saved.level === "jbod"
           ? " JBOD numbers are aggregate. One sequential stream stays on a single disk."
           : ""}
-        {zfs ? " ZFS stripe width varies per write, so this is the RAID 5/6 stand-in, not a ZFS iostat model." : ""}
       </p>
     </section>
   );
@@ -772,12 +772,21 @@ function RiskCard({ saved, calc }: { saved: Saved; calc: Extract<Calculation, { 
             </dd>
           </div>
           <div>
-            <dt className="text-xs text-subtle">Another drive fails during the rebuild</dt>
+            <dt className="text-xs text-subtle">Data lost to more failures during the rebuild</dt>
             <dd className="mt-1 font-mono text-sm text-foreground tabular-nums">
-              {formatChance(calc.extraFailureProbability)}
+              {formatChance(calc.dataLossProbability)}
             </dd>
-            <dd className="mt-1 text-sm text-muted">{calc.extraFailureDetail}</dd>
+            <dd className="mt-1 text-sm text-muted">{calc.dataLossDetail}</dd>
           </div>
+          {calc.redundancyLossProbability != null ? (
+            <div>
+              <dt className="text-xs text-subtle">Redundancy used up during the rebuild</dt>
+              <dd className="mt-1 font-mono text-sm text-foreground tabular-nums">
+                {formatChance(calc.redundancyLossProbability)}
+              </dd>
+              <dd className="mt-1 text-sm text-muted">{calc.redundancyLossDetail}</dd>
+            </div>
+          ) : null}
         </dl>
       ) : (
         <p className="mt-3 text-sm text-muted">Nothing to rebuild. A failed drive takes its data with it.</p>
