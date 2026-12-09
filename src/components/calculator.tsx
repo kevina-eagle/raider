@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from "react";
-import { AlertTriangle, Check, ChevronDown, Copy, Minus, Plus } from "lucide-react";
+import { AlertTriangle, Check, ChevronDown, Copy, Minus, Moon, Plus, Sun } from "lucide-react";
 import {
   LEVELS,
   PROFILES,
@@ -33,6 +33,9 @@ import {
 } from "@/lib/raid";
 
 const STORAGE_KEY = "raid-calculator-v1";
+const THEME_KEY = "raid-calculator-theme";
+
+type Theme = "dark" | "light";
 
 type Saved = {
   level: RaidLevel;
@@ -114,6 +117,7 @@ export function Calculator() {
   const [saved, setSaved] = useState<Saved>(DEFAULTS);
   const [hydrated, setHydrated] = useState(false);
   const [copied, setCopied] = useState(false);
+  const [theme, setTheme] = useState<Theme>("light");
   const [assumptionsOpen, setAssumptionsOpen] = useState(false);
   const [settled, setSettled] = useState({
     driveCount: DEFAULTS.driveCount,
@@ -129,6 +133,7 @@ export function Calculator() {
     const stored = loadSaved();
     if (stored) setSaved(stored);
     setHydrated(true);
+    setTheme(document.documentElement.getAttribute("data-theme") === "dark" ? "dark" : "light");
   }, []);
 
   useEffect(() => {
@@ -211,6 +216,16 @@ export function Calculator() {
     });
   }, [live]);
 
+  function toggleTheme() {
+    const next: Theme = theme === "light" ? "dark" : "light";
+    document.documentElement.setAttribute("data-theme", next);
+    localStorage.setItem(THEME_KEY, next);
+    document
+      .querySelector('meta[name="theme-color"]')
+      ?.setAttribute("content", next === "light" ? "#f3f5f7" : "#0c0e11");
+    setTheme(next);
+  }
+
   function patch(partial: Partial<Saved>) {
     setSaved((current) => ({ ...current, ...partial }));
   }
@@ -259,13 +274,28 @@ export function Calculator() {
             Usable capacity, how many failures the set can take, and what a rebuild actually risks.
           </p>
         </div>
-        <button
-          type="button"
-          onClick={() => setSaved(DEFAULTS)}
-          className="motion h-11 shrink-0 rounded-md border border-line px-3 text-sm text-muted hover:border-line-strong hover:text-foreground"
-        >
-          Reset
-        </button>
+        <div className="flex shrink-0 items-center gap-2">
+          <button
+            type="button"
+            onClick={toggleTheme}
+            aria-label={theme === "light" ? "Switch to dark mode" : "Switch to light mode"}
+            className="motion inline-flex h-11 items-center gap-2 rounded-md border border-line px-3 text-sm text-muted hover:border-line-strong hover:text-foreground"
+          >
+            {theme === "light" ? (
+              <Moon className="size-4" aria-hidden="true" />
+            ) : (
+              <Sun className="size-4" aria-hidden="true" />
+            )}
+            {theme === "light" ? "Dark" : "Light"}
+          </button>
+          <button
+            type="button"
+            onClick={() => setSaved(DEFAULTS)}
+            className="motion h-11 shrink-0 rounded-md border border-line px-3 text-sm text-muted hover:border-line-strong hover:text-foreground"
+          >
+            Reset
+          </button>
+        </div>
       </header>
 
       <div className="flex flex-col gap-4">
@@ -568,10 +598,10 @@ function CapacityBar({ calc, unit }: { calc: Extract<Calculation, { ok: true }>;
   const total = calc.rawBytes || 1;
   const family = familyOf(unit);
   const segments = [
-    { key: "usable", className: "bg-foreground", bytes: calc.usableBytes, label: "Usable" },
-    { key: "reserve", className: "bg-subtle", bytes: calc.reserveBytes, label: "Held back" },
-    { key: "protection", className: "bg-parity", bytes: calc.protectionBytes, label: "Parity / mirror" },
-    { key: "spare", className: "bg-line-strong", bytes: calc.spareBytes, label: "Hot spare" },
+    { key: "usable", className: "bg-bar", bytes: calc.usableBytes, label: "Usable" },
+    { key: "reserve", className: "bg-bar-soft", bytes: calc.reserveBytes, label: "Held back" },
+    { key: "protection", className: "bg-bar-blue", bytes: calc.protectionBytes, label: "Parity / mirror" },
+    { key: "spare", className: "bg-bar-blue-soft", bytes: calc.spareBytes, label: "Hot spare" },
   ].filter((segment) => segment.bytes > 0);
 
   return (

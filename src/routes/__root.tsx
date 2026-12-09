@@ -15,7 +15,7 @@ export const Route = createRootRoute({
         name: "description",
         content: "Plan RAID capacity, fault tolerance, and rebuild risk for a set of drives.",
       },
-      { name: "theme-color", content: "#0c0e11" },
+      { name: "theme-color", content: "#f3f5f7" },
     ],
     links: [
       { rel: "icon", type: "image/svg+xml", href: "/favicon.svg" },
@@ -34,6 +34,12 @@ export const Route = createRootRoute({
     <html lang="en" suppressHydrationWarning>
       <head>
         <HeadContent />
+        <script
+          dangerouslySetInnerHTML={{
+            __html:
+              '(function(){try{var t=localStorage.getItem("raid-calculator-theme");if(t!=="light"&&t!=="dark")t="light";document.documentElement.setAttribute("data-theme",t);var m=document.querySelector(\'meta[name="theme-color"]\');if(m)m.setAttribute("content",t==="light"?"#f3f5f7":"#0c0e11");}catch(e){}})();',
+          }}
+        />
       </head>
       <body>
         <PreviewHostBridge />
