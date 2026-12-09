@@ -888,35 +888,6 @@ export function convertSize(value: number, from: Unit, to: Unit): number {
   return (value * UNIT_BYTES[from]) / UNIT_BYTES[to];
 }
 
-export function summaryText(input: Inputs, calc: Calculation): string {
-  const name = LEVELS[input.level].name;
-  const spare =
-    input.spares > 0 ? `, ${input.spares} hot spare${input.spares === 1 ? "" : "s"}` : "";
-  if (!calc.ok) {
-    return `${input.driveCount} drives${spare} cannot be built as ${name}. ${calc.reason}`;
-  }
-  const usable = formatBoth(calc.usableBytes, input.driveUnit);
-  const raw = formatBytes(calc.rawBytes, familyOf(input.driveUnit));
-  const size = formatSizeInput(input.driveSize);
-  const reserve =
-    input.reservePct > 0 ? ` after a ${formatNumber(input.reservePct)}% reserve` : "";
-  const ure = calc.canRebuild
-    ? calc.ureFatal
-      ? `Chance of an unrecoverable read error during that rebuild, at 1 in 10^${input.ureExponent} bits: ${formatChance(calc.ureProbability)}. On this layout that error can lose data.`
-      : `Chance of a read error during that rebuild, at 1 in 10^${input.ureExponent} bits: ${formatChance(calc.ureProbability)}. Extra parity repairs a single error.`
-    : "A failure is not rebuildable.";
-  return [
-    `${input.driveCount} × ${size} ${input.driveUnit}${spare}, ${name}. ${calc.arrangement}.`,
-    `Usable ${usable.primary} (${usable.secondary})${reserve}, ${formatPercent(calc.efficiencyOfRaw)} of ${raw} installed.`,
-    calc.faultSummary,
-    calc.canRebuild
-      ? `Rebuilding one drive at ${formatNumber(input.rebuildMBps)} MB/s takes about ${formatDuration(calc.rebuildSeconds)}.`
-      : "There is no rebuild.",
-    ure,
-    "Planning model only. The controller, the filesystem, and the workload move the real numbers.",
-  ].join(" ");
-}
-
 export function profileById(id: string): Profile | undefined {
   return PROFILES.find((profile) => profile.id === id);
 }
