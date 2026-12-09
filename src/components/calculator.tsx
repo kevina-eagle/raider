@@ -13,6 +13,7 @@ import {
   formatBoth,
   formatBytes,
   formatChance,
+  formatChanceShort,
   formatDuration,
   formatIops,
   formatNumber,
@@ -58,7 +59,15 @@ const DEFAULTS: Saved = {
   afrPct: DEFAULT_PROFILE.afrPct,
   replaceHours: 24,
   fillPct: 50,
+  rebuildSpeedPct: 100,
 };
+
+const LOAD_PRESETS = [
+  { value: 100, label: "Idle" },
+  { value: 75, label: "Light" },
+  { value: 50, label: "Busy" },
+  { value: 25, label: "Heavy" },
+];
 
 const REPLACE_PRESETS = [
   { value: 4, label: "4 hr" },
@@ -71,6 +80,10 @@ const FILL_PRESETS = [25, 50, 80, 100].map((pct) => ({ value: pct, label: `${pct
 function isZfs(level: RaidLevel): boolean {
   return level === "raidz1" || level === "raidz2" || level === "raidz3";
 }
+
+/** Level gets a little more room than the four figures beside it. */
+const COMPARE_COLUMNS =
+  "grid-cols-[minmax(0,1.5fr)_repeat(3,minmax(0,1fr))] sm:grid-cols-[minmax(0,1.5fr)_repeat(4,minmax(0,1fr))]";
 
 const RESERVE_PRESETS = [0, 5, 10, 20];
 const URE_PRESETS = [14, 15, 16, 17];
@@ -94,6 +107,7 @@ function toInputs(saved: Saved): Inputs {
     afrPct: saved.afrPct,
     replaceHours: saved.replaceHours,
     fillPct: saved.fillPct,
+    rebuildSpeedPct: saved.rebuildSpeedPct,
   };
 }
 
@@ -517,6 +531,17 @@ export function Calculator({ shared = null }: { shared?: SharedSettings | null }
                   onChange={(afrPct) => patch({ afrPct })}
                 />
                 <PresetPicker
+                  label="Array load during a rebuild"
+                  options={LOAD_PRESETS}
+                  value={saved.rebuildSpeedPct}
+                  onPick={(rebuildSpeedPct) => patch({ rebuildSpeedPct })}
+                  note={`A rebuild shares the drives with normal work. ${
+                    saved.rebuildSpeedPct < 100
+                      ? `At this load it gets ${formatNumber(saved.rebuildSpeedPct)}% of the rebuild speed.`
+                      : "Idle assumes it gets the full rebuild speed."
+                  } Busy arrays often rebuild 2–4× slower.`}
+                />
+                <PresetPicker
                   label="Time to replace a failed drive"
                   options={REPLACE_PRESETS}
                   value={saved.replaceHours}
@@ -782,8 +807,14 @@ function RiskCard({ saved, calc }: { saved: Saved; calc: Extract<Calculation, { 
           <div>
             <dt className="text-xs text-subtle">Time for one drive</dt>
             <dd className="mt-1 font-mono text-sm text-foreground tabular-nums">
-              {formatDuration(calc.rebuildSeconds)} at {formatNumber(saved.rebuildMBps)} MB/s
+              {formatDuration(calc.rebuildSeconds)} at {formatNumber(calc.rebuildRateMBps)} MB/s
             </dd>
+            {saved.rebuildSpeedPct < 100 ? (
+              <dd className="mt-1 text-sm text-muted">
+                Normal work on the array leaves the rebuild {formatNumber(saved.rebuildSpeedPct)}% of its{" "}
+                {formatNumber(saved.rebuildMBps)} MB/s.
+              </dd>
+            ) : null}
             <dd className="mt-1 text-sm text-muted">
               Reads {formatBytes(calc.rebuildReadBytes, familyOf(saved.driveUnit))} from{" "}
               {calc.rebuildReadDrives === 1 ? "1 drive" : `${calc.rebuildReadDrives} drives`}.
@@ -839,6 +870,16 @@ function RiskCard({ saved, calc }: { saved: Saved; calc: Extract<Calculation, { 
               <dd className="mt-1 text-sm text-muted">{calc.redundancyLossDetail}</dd>
             </div>
           ) : null}
+          <div>
+            <dt className="text-xs text-subtle">Data loss from drive failures, per year</dt>
+            <dd className="mt-1 font-mono text-sm text-foreground tabular-nums">
+              {formatChance(calc.annualDataLossProbability)}
+            </dd>
+            <dd className="mt-1 text-sm text-muted">
+              About {formatNumber(calc.active * (saved.afrPct / 100))} drive failures a year at this failure rate, each
+              with the chance above of turning into data loss. Read errors are not included.
+            </dd>
+          </div>
         </dl>
       ) : (
         <p className="mt-3 text-sm text-muted">Nothing to rebuild. A failed drive takes its data with it.</p>
@@ -848,6 +889,13 @@ function RiskCard({ saved, calc }: { saved: Saved; calc: Extract<Calculation, { 
           <AlertTriangle className="mt-0.5 size-4 shrink-0 text-warn" aria-hidden="true" />
           <p className="text-sm text-muted">{calc.caution}</p>
         </div>
+      ) : null}
+      {calc.canRebuild ? (
+        <p className="mt-4 text-xs leading-relaxed text-subtle">
+          These odds treat drives as failing independently. Drives from the same batch, under rebuild stress, fail
+          together more often, so real risk is higher. The read-error rate is the drive&apos;s worst-case spec, and real
+          drives usually do much better.
+        </p>
       ) : null}
     </section>
   );
@@ -868,11 +916,12 @@ function CompareCard({
     <section className="rounded-xl border border-line bg-surface p-5">
       <h2 className="text-sm font-medium text-foreground">Same drives, other layouts</h2>
       <p className="mt-1 text-sm text-muted">Usable space if you only change the RAID level.</p>
-      <div className="mt-4 grid grid-cols-4 gap-2 px-3 text-xs text-subtle">
+      <div className={`mt-4 grid ${COMPARE_COLUMNS} gap-2 px-3 text-xs text-subtle`}>
         <span>Level</span>
         <span className="text-right">Usable</span>
         <span className="text-right">Survives</span>
-        <span className="text-right">Of raw</span>
+        <span className="hidden text-right sm:block">Of raw</span>
+        <span className="text-right">Loss / yr</span>
       </div>
       <div className="mt-1 flex flex-col gap-1">
         {rows.map((row) => {
@@ -886,7 +935,7 @@ function CompareCard({
               aria-current={current ? "true" : undefined}
               onClick={() => onPick(row.level, row.groups, row.mirrorWidth)}
               className={
-                "motion grid min-h-11 grid-cols-4 items-center gap-2 rounded-md border px-3 py-2 text-left disabled:cursor-not-allowed " +
+                `motion grid min-h-11 ${COMPARE_COLUMNS} items-center gap-2 rounded-md border px-3 py-2 text-left disabled:cursor-not-allowed ` +
                 (current
                   ? "border-line-strong bg-elevated"
                   : "border-transparent hover:border-line hover:bg-background")
@@ -904,13 +953,20 @@ function CompareCard({
               <span className="text-right text-sm text-muted">
                 {ok ? survivesLabel(row.calc.guaranteedFaults, row.calc.bestCaseFaults) : "—"}
               </span>
-              <span className="text-right font-mono text-sm text-muted tabular-nums">
+              <span className="hidden text-right font-mono text-sm text-muted tabular-nums sm:block">
                 {ok ? formatPercent(row.calc.efficiencyOfRaw) : "—"}
+              </span>
+              <span className="text-right font-mono text-sm text-muted tabular-nums">
+                {ok ? formatChanceShort(row.calc.annualDataLossProbability) : "—"}
               </span>
             </button>
           );
         })}
       </div>
+      <p className="mt-3 text-xs text-subtle">
+        Loss / yr is the chance of losing data to drive failures in a year, with your failure rate, spares and
+        replacement time. Read errors during a rebuild add to it on RAID 5, RAID-Z1, RAID 01 and 2-way mirrors.
+      </p>
     </section>
   );
 }

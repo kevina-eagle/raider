@@ -18,6 +18,7 @@ const SETTINGS: Settings = {
   afrPct: 0.6,
   replaceHours: 72,
   fillPct: 80,
+  rebuildSpeedPct: 50,
 };
 
 function token(payload: string): string {
@@ -45,8 +46,20 @@ describe("share links", () => {
   });
 
   it("still open links made before the replacement time and pool fill were added", () => {
-    const { replaceHours: _replace, fillPct: _fill, ...older } = SETTINGS;
+    const { replaceHours: _replace, fillPct: _fill, rebuildSpeedPct: _load, ...older } = SETTINGS;
     assert.deepEqual(decodeShare(token("raid60|24|0|18|TB|3|3|10|140|200|150|16|0.6")), older);
+  });
+
+  it("still open links made before the rebuild load was added", () => {
+    const { rebuildSpeedPct: _load, ...older } = SETTINGS;
+    assert.deepEqual(decodeShare(token("raid60|24|0|18|TB|3|3|10|140|200|150|16|0.6|72|80")), older);
+  });
+
+  it("reject an out-of-range rebuild load", () => {
+    const base = "raid60|24|0|18|TB|3|3|10|140|200|150|16|0.6|72|80";
+    assert.notEqual(decodeShare(token(`${base}|50`)), null);
+    assert.equal(decodeShare(token(`${base}|5`)), null);
+    assert.equal(decodeShare(token(`${base}|101`)), null);
   });
 
   it("reject an out-of-range replacement time or pool fill, or a half-written link", () => {

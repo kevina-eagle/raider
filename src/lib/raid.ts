@@ -51,6 +51,11 @@ export type Inputs = {
   replaceHours: number;
   /** How full the pool is. Only ZFS uses it: a resilver copies stored data only. */
   fillPct: number;
+  /**
+   * Share of the rebuild speed left over by normal work on the array:
+   * 100 when idle, lower when the array is busy serving I/O.
+   */
+  rebuildSpeedPct: number;
 };
 
 export type Profile = {
@@ -164,6 +169,14 @@ export type Calculation =
       rebuildReadDrives: number;
       ureProbability: number;
       ureFatal: boolean;
+      /** Rebuild speed after the array's own load takes its share. */
+      rebuildRateMBps: number;
+      /**
+       * Chance of losing data to drive failures within a year: every drive
+       * failure is a chance for further failures while degraded. Read errors
+       * are not counted here; see ureProbability.
+       */
+      annualDataLossProbability: number;
       /** Waiting for a replacement drive before the rebuild can start. Zero with a hot spare. */
       waitSeconds: number;
       /** How long the array runs degraded: the wait plus the rebuild. */
@@ -248,6 +261,7 @@ export function coerce(input: Inputs): Inputs {
     afrPct: clamp(input.afrPct, 0, 20),
     replaceHours: clamp(input.replaceHours, 0, 2000),
     fillPct: clamp(input.fillPct, 1, 100),
+    rebuildSpeedPct: clamp(input.rebuildSpeedPct, 10, 100),
     driveSize: Number.isFinite(input.driveSize) ? Math.max(0, input.driveSize) : 0,
   };
 }
@@ -750,7 +764,9 @@ export function calculate(raw: Inputs): Calculation {
   const resilverFraction = zfs ? input.fillPct / 100 : null;
   const rebuiltBytes = driveBytes * (resilverFraction ?? 1);
   const rebuildReadBytes = shape.canRebuild ? shape.rebuildReadDrives * rebuiltBytes : 0;
-  const rebuildSeconds = shape.canRebuild ? rebuiltBytes / (input.rebuildMBps * 1_000_000) : 0;
+  // Normal I/O on the array takes its share of the drives during a rebuild.
+  const rebuildRateMBps = input.rebuildMBps * (input.rebuildSpeedPct / 100);
+  const rebuildSeconds = shape.canRebuild ? rebuiltBytes / (rebuildRateMBps * 1_000_000) : 0;
   const ureProbability = shape.canRebuild
     ? ureChance(rebuildReadBytes * 8, input.ureExponent)
     : 0;
@@ -760,6 +776,11 @@ export function calculate(raw: Inputs): Calculation {
   const degradedSeconds = waitSeconds + rebuildSeconds;
   const pEach = shape.canRebuild ? (input.afrPct / 100) * (degradedSeconds / YEAR_SECONDS) : 0;
   const risk = rebuildFailureRisk(input.level, shape, active, pEach);
+  // Drive failures arrive at about active × AFR a year. Each one loses data
+  // with the chance computed above (certainly, with no redundancy at all).
+  const failuresPerYear = active * (input.afrPct / 100);
+  const lossPerFailure = shape.canRebuild ? risk.dataLossProbability : 1;
+  const annualDataLossProbability = 1 - Math.exp(-failuresPerYear * lossPerFailure);
 
   return {
     ok: true,
@@ -779,7 +800,9 @@ export function calculate(raw: Inputs): Calculation {
     seqReadMBps,
     seqWriteMBps,
     rebuildSeconds,
+    rebuildRateMBps,
     rebuildReadBytes,
+    annualDataLossProbability,
     waitSeconds,
     degradedSeconds,
     resilverFraction,
@@ -968,6 +991,16 @@ export function formatChance(p: number): string {
     return `1 in ${new Intl.NumberFormat("en-US", { maximumFractionDigits: 0 }).format(Math.round(n))}`;
   }
   return "Negligible";
+}
+
+/** formatChance for narrow table cells: "1 in 17k" rather than "1 in 17,005". */
+export function formatChanceShort(p: number): string {
+  if (!Number.isFinite(p) || p <= 0) return "≈ 0";
+  if (p >= 0.995) return "~100%";
+  if (p >= 0.0001) return formatChance(p);
+  const n = 1 / p;
+  if (n >= 1_000_000) return "≈ 0";
+  return `1 in ${Math.round(n / 1000)}k`;
 }
 
 export function formatPercent(ratio: number): string {
