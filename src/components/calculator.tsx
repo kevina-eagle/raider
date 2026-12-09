@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from "react";
-import { AlertTriangle, Check, ChevronDown, Copy, Minus, Moon, Plus, Sun } from "lucide-react";
+import { useRouter } from "@tanstack/react-router";
+import { AlertTriangle, Check, ChevronDown, Link, Minus, Moon, Plus, Sun } from "lucide-react";
 import {
   LEVELS,
   PROFILES,
@@ -23,7 +24,6 @@ import {
   matchingProfile,
   profileById,
   stripeRows,
-  summaryText,
   survivesLabel,
   type Calculation,
   type Inputs,
@@ -94,6 +94,30 @@ function toInputs(saved: Saved): Inputs {
   };
 }
 
+type ShareFields = Pick<Saved, "level" | "driveCount" | "spares" | "sizeText" | "driveUnit">;
+
+function encodeShare(saved: ShareFields): string {
+  const payload = [saved.level, saved.driveCount, saved.spares, saved.sizeText, saved.driveUnit].join("|");
+  return btoa(payload).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/g, "");
+}
+
+export function decodeShare(token: string): ShareFields | null {
+  try {
+    const pad = token.length % 4 === 0 ? "" : "=".repeat(4 - (token.length % 4));
+    const payload = atob(token.replace(/-/g, "+").replace(/_/g, "/") + pad);
+    const [level, drives, spares, size, unit] = payload.split("|");
+    const driveCount = Number(drives);
+    const spareCount = Number(spares);
+    if (!isLevel(level) || !isUnit(unit)) return null;
+    if (!Number.isInteger(driveCount) || driveCount < 1 || driveCount > 240) return null;
+    if (!Number.isInteger(spareCount) || spareCount < 0 || spareCount >= driveCount) return null;
+    if (!/^\d{1,4}(\.\d{1,4})?$/.test(size ?? "")) return null;
+    return { level, driveCount, spares: spareCount, sizeText: size, driveUnit: unit };
+  } catch {
+    return null;
+  }
+}
+
 function loadSaved(): Saved | null {
   try {
     const raw = localStorage.getItem(STORAGE_KEY);
@@ -113,16 +137,18 @@ function loadSaved(): Saved | null {
   }
 }
 
-export function Calculator() {
-  const [saved, setSaved] = useState<Saved>(DEFAULTS);
+export function Calculator({ shared = null }: { shared?: ShareFields | null }) {
+  const router = useRouter();
+  const initial = shared ? { ...DEFAULTS, ...shared } : DEFAULTS;
+  const [saved, setSaved] = useState<Saved>(initial);
   const [hydrated, setHydrated] = useState(false);
   const [copied, setCopied] = useState(false);
   const [theme, setTheme] = useState<Theme>("light");
   const [assumptionsOpen, setAssumptionsOpen] = useState(false);
   const [settled, setSettled] = useState({
-    driveCount: DEFAULTS.driveCount,
-    spares: DEFAULTS.spares,
-    sizeText: DEFAULTS.sizeText,
+    driveCount: initial.driveCount,
+    spares: initial.spares,
+    sizeText: initial.sizeText,
   });
   const [settleLive, setSettleLive] = useState(false);
   const [flushId, setFlushId] = useState(0);
@@ -131,10 +157,18 @@ export function Calculator() {
 
   useEffect(() => {
     const stored = loadSaved();
-    if (stored) setSaved(stored);
+    if (stored) {
+      const next = shared ? { ...stored, ...shared } : stored;
+      setSaved(next);
+      setSettled({
+        driveCount: next.driveCount,
+        spares: next.spares,
+        sizeText: next.sizeText,
+      });
+    }
     setHydrated(true);
     setTheme(document.documentElement.getAttribute("data-theme") === "dark" ? "dark" : "light");
-  }, []);
+  }, [shared]);
 
   useEffect(() => {
     if (!hydrated) return;
@@ -254,10 +288,11 @@ export function Calculator() {
     });
   }
 
-  async function copySummary() {
-    const text = summaryText(inputs, calc);
+  async function copyLink() {
     try {
-      await navigator.clipboard.writeText(text);
+      const token = encodeShare(saved);
+      const href = router.buildLocation({ to: "/$share", params: { share: token } }).href;
+      await navigator.clipboard.writeText(new URL(href, window.location.origin).href);
       setCopied(true);
       window.setTimeout(() => setCopied(false), 1600);
     } catch {
@@ -299,7 +334,7 @@ export function Calculator() {
       </header>
 
       <div className="flex flex-col gap-4">
-          <ResultHero saved={saved} calc={calc} onCopy={copySummary} copied={copied} />
+          <ResultHero saved={saved} calc={calc} onCopy={copyLink} copied={copied} />
           <section className="rounded-xl border border-line bg-surface p-5">
             <h2 className="text-sm font-medium text-foreground">Drives</h2>
             <div className="mt-3 grid items-start gap-4 md:grid-cols-3">
@@ -545,8 +580,8 @@ function ResultHero({
           onClick={onCopy}
           className="motion inline-flex h-11 shrink-0 items-center gap-2 rounded-md bg-accent px-3 text-sm font-medium text-accent-foreground hover:opacity-90"
         >
-          {copied ? <Check className="size-4" aria-hidden="true" /> : <Copy className="size-4" aria-hidden="true" />}
-          {copied ? "Copied" : "Copy summary"}
+          {copied ? <Check className="size-4" aria-hidden="true" /> : <Link className="size-4" aria-hidden="true" />}
+          {copied ? "Copied" : "Copy link"}
         </button>
       </div>
       {calc.ok ? (
