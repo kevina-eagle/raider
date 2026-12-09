@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import {
   atLeastFailures,
   calculate,
+  formatChanceShort,
   formatDuration,
   convertSizeText,
   isSizeText,
@@ -31,6 +32,7 @@ function inputs(partial: Partial<Inputs>): Inputs {
     // No replacement wait and a full pool, so older tests see a plain rebuild.
     replaceHours: 0,
     fillPct: 100,
+    rebuildSpeedPct: 100,
     ...partial,
   };
 }
@@ -248,6 +250,55 @@ describe("time running degraded", () => {
 
   it("RAID 0 has nothing to wait for", () => {
     assert.equal(ok({ level: "raid0", replaceHours: 24 }).degradedSeconds, 0);
+  });
+});
+
+describe("rebuild under load", () => {
+  it("a busy array rebuilds slower, which widens the risk window", () => {
+    const idle = ok({ level: "raid6" });
+    const busy = ok({ level: "raid6", rebuildSpeedPct: 50 });
+    assert.equal(busy.rebuildRateMBps, 60);
+    assert.ok(Math.abs(busy.rebuildSeconds - idle.rebuildSeconds * 2) < 1e-6);
+    assert.equal(busy.ureProbability, idle.ureProbability);
+    assert.ok(busy.redundancyLossProbability! > idle.redundancyLossProbability!);
+  });
+
+  it("is kept between 10% and 100%", () => {
+    assert.equal(ok({ level: "raid5", rebuildSpeedPct: 0 }).rebuildRateMBps, 12);
+    assert.equal(ok({ level: "raid5", rebuildSpeedPct: 200 }).rebuildRateMBps, 120);
+  });
+});
+
+describe("annual data loss", () => {
+  it("is every drive failure times its chance of turning into data loss", () => {
+    const calc = ok({ level: "raid5" });
+    const failures = 12 * 0.008;
+    const expected = 1 - Math.exp(-failures * calc.dataLossProbability);
+    assert.ok(Math.abs(calc.annualDataLossProbability - expected) < 1e-15);
+  });
+
+  it("without redundancy, any drive failure loses data", () => {
+    const calc = ok({ level: "raid0" });
+    assert.ok(Math.abs(calc.annualDataLossProbability - (1 - Math.exp(-12 * 0.008))) < 1e-12);
+  });
+
+  it("ranks levels by redundancy", () => {
+    const r5 = ok({ level: "raid5" }).annualDataLossProbability;
+    const r6 = ok({ level: "raid6" }).annualDataLossProbability;
+    const z3 = ok({ level: "raidz3" }).annualDataLossProbability;
+    const r0 = ok({ level: "raid0" }).annualDataLossProbability;
+    assert.ok(r0 > r5 && r5 > r6 && r6 > z3 && z3 > 0);
+  });
+
+  it("has a short form for the comparison table", () => {
+    assert.equal(formatChanceShort(1 / 17_005), "1 in 17k");
+    assert.equal(formatChanceShort(0.092), "9.2%");
+    assert.equal(formatChanceShort(1e-8), "≈ 0");
+    assert.equal(formatChanceShort(0), "≈ 0");
+  });
+
+  it("is zero when the failure rate is zero", () => {
+    assert.equal(ok({ level: "raid5", afrPct: 0 }).annualDataLossProbability, 0);
   });
 });
 

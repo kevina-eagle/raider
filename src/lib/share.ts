@@ -17,6 +17,7 @@ export type Settings = {
   afrPct: number;
   replaceHours: number;
   fillPct: number;
+  rebuildSpeedPct: number;
 };
 
 type CoreFields = Pick<Settings, "level" | "driveCount" | "spares" | "sizeText" | "driveUnit">;
@@ -45,12 +46,14 @@ const EXTRA_FIELDS: readonly { key: NumericKey; min: number; max: number; intege
   // Added after the first full-settings links.
   { key: "replaceHours", min: 0, max: 2000, integer: false },
   { key: "fillPct", min: 1, max: 100, integer: false },
+  // Added with the rebuild-load setting.
+  { key: "rebuildSpeedPct", min: 10, max: 100, integer: false },
 ];
 
 const CORE_COUNT = 5;
 
 /** Field counts links have been written with: core only, then each extension. */
-const KNOWN_LENGTHS = [CORE_COUNT, CORE_COUNT + 8, CORE_COUNT + EXTRA_FIELDS.length];
+const KNOWN_LENGTHS = [CORE_COUNT, CORE_COUNT + 8, CORE_COUNT + 10, CORE_COUNT + EXTRA_FIELDS.length];
 
 export function encodeShare(settings: Settings): string {
   const payload = [
