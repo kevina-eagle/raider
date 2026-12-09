@@ -157,8 +157,16 @@ export type Calculation =
       rebuildReadDrives: number;
       ureProbability: number;
       ureFatal: boolean;
-      extraFailureProbability: number;
-      extraFailureDetail: string;
+      /** Chance enough further drives fail during the rebuild to lose data. */
+      dataLossProbability: number;
+      dataLossDetail: string;
+      /**
+       * Chance further failures during the rebuild use up the remaining
+       * redundancy without losing data. Null where the next failure is
+       * already fatal.
+       */
+      redundancyLossProbability: number | null;
+      redundancyLossDetail: string | null;
       caution: string | null;
       zfsFillBytes: number | null;
     };
@@ -325,7 +333,9 @@ function shapeOf(input: Inputs, active: number): { ok: false; reason: string } |
         active,
         dataDrives: active - 1,
         parityDrives: 1,
-        writePenalty: 4,
+        // RAID-Z writes are always full-stripe (copy-on-write), so there is no
+        // read-modify-write cycle.
+        writePenalty: zfs ? 1 : 4,
         guaranteedFaults: 1,
         bestCaseFaults: 1,
         arrangement: zfs
@@ -350,7 +360,7 @@ function shapeOf(input: Inputs, active: number): { ok: false; reason: string } |
         active,
         dataDrives: active - 2,
         parityDrives: 2,
-        writePenalty: 6,
+        writePenalty: zfs ? 1 : 6,
         guaranteedFaults: 2,
         bestCaseFaults: 2,
         arrangement: zfs
@@ -373,7 +383,7 @@ function shapeOf(input: Inputs, active: number): { ok: false; reason: string } |
         active,
         dataDrives: active - 3,
         parityDrives: 3,
-        writePenalty: 8,
+        writePenalty: 1,
         guaranteedFaults: 3,
         bestCaseFaults: 3,
         arrangement: `RAID-Z3 vdev, ${active} drives`,
@@ -524,90 +534,152 @@ function base(partial: {
   };
 }
 
-function extraFailure(
-  input: Inputs,
+/**
+ * Chance that at least `k` of `n` independent drives fail, each with
+ * probability `p`. Sums the upper tail directly, so tiny results don't
+ * vanish into floating-point cancellation.
+ */
+export function atLeastFailures(n: number, k: number, p: number): number {
+  if (k <= 0) return 1;
+  if (k > n || !(p > 0)) return 0;
+  if (p >= 1) return 1;
+  let coefficient = 1; // C(n, i), built up as i increases
+  let sum = 0;
+  for (let i = 0; i <= n; i += 1) {
+    if (i > 0) coefficient = (coefficient * (n - i + 1)) / i;
+    if (i >= k) sum += coefficient * p ** i * (1 - p) ** (n - i);
+  }
+  return Math.min(1, sum);
+}
+
+type RebuildExposure = {
+  /** Drives whose failure during the rebuild counts against this array. */
+  exposed: number;
+  /** How many of those can still fail without losing data. */
+  tolerance: number;
+  dataLossDetail: string;
+  /** Where the exposed drives are, for the redundancy wording. */
+  scope: string;
+};
+
+function rebuildExposure(level: RaidLevel, shape: Shape, active: number): RebuildExposure | null {
+  const { groupSize, mirrorWidth } = shape;
+  switch (level) {
+    case "raid1": {
+      const left = active - 1;
+      return {
+        exposed: left,
+        tolerance: left - 1,
+        dataLossDetail:
+          left === 1
+            ? "The remaining mirror is the only copy. If it fails during the rebuild, the pair is gone."
+            : `Data loss needs ${left === 2 ? "both remaining mirrors" : `all ${left} remaining mirrors`} to fail during the rebuild.`,
+        scope: "",
+      };
+    }
+    case "raid10":
+      return {
+        exposed: mirrorWidth - 1,
+        tolerance: mirrorWidth - 2,
+        dataLossDetail:
+          mirrorWidth === 2
+            ? "Only the mirror partner matters. A failure in any other group does not take the array down."
+            : "Both other members of the degraded mirror group would have to fail before the rebuild finishes.",
+        scope: " in the degraded mirror group",
+      };
+    case "raid01": {
+      const leg = active / 2;
+      return {
+        exposed: leg,
+        tolerance: 0,
+        dataLossDetail: `Any of the ${leg} drives in the surviving stripe, failing during the rebuild, loses the array.`,
+        scope: "",
+      };
+    }
+    case "raid5":
+    case "raidz1":
+      return {
+        exposed: active - 1,
+        tolerance: 0,
+        dataLossDetail: `Any of the other ${active - 1} drives failing during the rebuild loses the array.`,
+        scope: "",
+      };
+    case "raid50":
+      return {
+        exposed: groupSize - 1,
+        tolerance: 0,
+        dataLossDetail: `Any of the other ${groupSize - 1} drives in the degraded RAID 5 group, failing during the rebuild, loses the array.`,
+        scope: "",
+      };
+    case "raid6":
+    case "raidz2":
+      return {
+        exposed: active - 1,
+        tolerance: 1,
+        dataLossDetail: `Data loss needs 2 of the other ${active - 1} drives to fail before the rebuild finishes.`,
+        scope: "",
+      };
+    case "raid60":
+      return {
+        exposed: groupSize - 1,
+        tolerance: 1,
+        dataLossDetail: `Data loss needs 2 of the other ${groupSize - 1} drives in the degraded RAID 6 group to fail before the rebuild finishes.`,
+        scope: " in the degraded group",
+      };
+    case "raidz3":
+      return {
+        exposed: active - 1,
+        tolerance: 2,
+        dataLossDetail: `Data loss needs 3 of the other ${active - 1} drives to fail before the rebuild finishes.`,
+        scope: "",
+      };
+    default:
+      return null;
+  }
+}
+
+type RebuildFailureRisk = {
+  dataLossProbability: number;
+  dataLossDetail: string;
+  /** Null where one more failure already loses data, so the two would be the same figure. */
+  redundancyLossProbability: number | null;
+  redundancyLossDetail: string | null;
+};
+
+function rebuildFailureRisk(
+  level: RaidLevel,
   shape: Shape,
   active: number,
   pEach: number,
-): { probability: number; detail: string } {
-  const { level } = input;
-  const { groupSize, mirrorWidth } = shape;
-  if (!shape.canRebuild || pEach <= 0) {
+): RebuildFailureRisk {
+  const exposure = shape.canRebuild ? rebuildExposure(level, shape, active) : null;
+  if (!exposure) {
     return {
-      probability: 0,
-      detail: shape.canRebuild
-        ? "No annual failure rate is set, so drive-failure odds during the rebuild are not estimated."
-        : "There is nothing to rebuild.",
+      dataLossProbability: 0,
+      dataLossDetail: "There is nothing to rebuild.",
+      redundancyLossProbability: null,
+      redundancyLossDetail: null,
     };
   }
-
-  if (level === "raid1") {
-    const copiesLeft = active - 1;
-    if (copiesLeft <= 1) {
-      const probability = 1 - (1 - pEach) ** 1;
-      return {
-        probability,
-        detail: "The remaining mirror is the only copy. If it fails during the rebuild, the pair is gone.",
-      };
-    }
-    const probability = pEach ** copiesLeft;
-    const copies =
-      copiesLeft === 2 ? "both remaining mirrors" : `all ${copiesLeft} remaining mirrors`;
+  const { exposed, tolerance, scope } = exposure;
+  const hasRedundancyFigure = tolerance >= 1;
+  if (!(pEach > 0)) {
     return {
-      probability,
-      detail: `One more failure still leaves a copy. Data loss needs ${copies} to fail during the rebuild.`,
+      dataLossProbability: 0,
+      dataLossDetail: "No annual failure rate is set, so drive-failure odds during the rebuild are not estimated.",
+      redundancyLossProbability: hasRedundancyFigure ? 0 : null,
+      redundancyLossDetail: hasRedundancyFigure ? "Not estimated without an annual failure rate." : null,
     };
   }
-
-  if (level === "raid10") {
-    if (mirrorWidth === 2) {
-      return {
-        probability: pEach,
-        detail: "Only the mirror partner matters. A failure in any other group does not take the array down.",
-      };
-    }
-    return {
-      probability: pEach ** 2,
-      detail: "Both other members of the degraded mirror group would have to fail before the rebuild finishes.",
-    };
-  }
-
-  if (level === "raid01") {
-    const leg = active / 2;
-    return {
-      probability: 1 - (1 - pEach) ** leg,
-      detail: `Any of the ${leg} drives in the surviving stripe, failing during the rebuild, loses the array.`,
-    };
-  }
-
-  if (level === "raid5" || level === "raidz1" || level === "raid50") {
-    const count = level === "raid50" ? groupSize - 1 : active - 1;
-    return {
-      probability: 1 - (1 - pEach) ** count,
-      detail:
-        level === "raid50"
-          ? `Any of the other ${count} drives in the degraded RAID 5 group, failing now, loses the array.`
-          : `Any of the other ${count} drives failing during the rebuild loses the array.`,
-    };
-  }
-
-  if (level === "raid6" || level === "raidz2" || level === "raid60") {
-    const count = level === "raid60" ? groupSize - 1 : active - 1;
-    return {
-      probability: 1 - (1 - pEach) ** count,
-      detail: `Chance one of the ${count} exposed drives fails before the rebuild finishes. The volume stays up, on its last parity${level === "raid60" ? " in that group" : ""}.`,
-    };
-  }
-
-  if (level === "raidz3") {
-    const count = active - 1;
-    return {
-      probability: 1 - (1 - pEach) ** count,
-      detail: `Chance a second drive fails during the rebuild (${count} exposed). Two parity blocks would still remain.`,
-    };
-  }
-
-  return { probability: 0, detail: "" };
+  const more = tolerance === 1 ? "another drive fails" : `${tolerance} more drives fail`;
+  return {
+    dataLossProbability: atLeastFailures(exposed, tolerance + 1, pEach),
+    dataLossDetail: exposure.dataLossDetail,
+    redundancyLossProbability: hasRedundancyFigure ? atLeastFailures(exposed, tolerance, pEach) : null,
+    redundancyLossDetail: hasRedundancyFigure
+      ? `Chance ${more}${scope} before the rebuild finishes. The array stays up, but with no redundancy left, so a read error or one more failure would then lose data.`
+      : null,
+  };
 }
 
 function cautionFor(level: RaidLevel, shape: Shape, ure: number, driveBytes: number): string | null {
@@ -644,7 +716,10 @@ export function calculate(raw: Inputs): Calculation {
   const usableBytes = usableBeforeReserve - reserveBytes;
   const protectionBytes = (shape.parityDrives + shape.mirrorDrives) * driveBytes;
   const spareBytes = input.spares * driveBytes;
-  const readIops = active * input.iops;
+  const zfs = input.level === "raidz1" || input.level === "raidz2" || input.level === "raidz3";
+  // Every RAID-Z block is spread across the whole vdev, so each random I/O
+  // occupies all of its drives: a vdev gives about one drive's random IOPS.
+  const readIops = (zfs ? 1 : active) * input.iops;
   const writeIops = shape.writePenalty > 0 ? readIops / shape.writePenalty : 0;
 
   const seqReadMBps = sequentialRead(input.level, active, shape.dataDrives, input.seqMBps);
@@ -662,8 +737,7 @@ export function calculate(raw: Inputs): Calculation {
     ? ureChance(rebuildReadBytes * 8, input.ureExponent)
     : 0;
   const pEach = shape.canRebuild ? (input.afrPct / 100) * (rebuildSeconds / YEAR_SECONDS) : 0;
-  const extra = extraFailure(input, shape, active, pEach);
-  const zfs = input.level === "raidz1" || input.level === "raidz2" || input.level === "raidz3";
+  const risk = rebuildFailureRisk(input.level, shape, active, pEach);
 
   return {
     ok: true,
@@ -685,8 +759,7 @@ export function calculate(raw: Inputs): Calculation {
     rebuildSeconds,
     rebuildReadBytes,
     ureProbability,
-    extraFailureProbability: extra.probability,
-    extraFailureDetail: extra.detail,
+    ...risk,
     caution: cautionFor(input.level, shape, ureProbability, driveBytes),
     zfsFillBytes: zfs ? usableBytes * 0.8 : null,
   };

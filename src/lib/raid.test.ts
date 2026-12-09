@@ -1,6 +1,7 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 import {
+  atLeastFailures,
   calculate,
   convertSizeText,
   isSizeText,
@@ -105,6 +106,101 @@ describe("RAID 01 rebuild", () => {
     const raid10 = ok({ level: "raid10", driveCount: 8 });
     assert.equal(raid10.rebuildReadBytes, 8 * TB);
     assert.ok(raid01.ureProbability > raid10.ureProbability);
+  });
+});
+
+describe("random IOPS", () => {
+  it("RAID 6 reads from every drive and pays the write penalty", () => {
+    const calc = ok({ level: "raid6" });
+    assert.equal(calc.readIops, 12 * 80);
+    assert.equal(calc.writeIops, (12 * 80) / 6);
+  });
+
+  for (const level of ["raidz1", "raidz2", "raidz3"] as const) {
+    it(`a ${level} vdev gives about one drive's random IOPS, with no write penalty`, () => {
+      const calc = ok({ level });
+      assert.equal(calc.readIops, 80);
+      assert.equal(calc.writePenalty, 1);
+      assert.equal(calc.writeIops, 80);
+    });
+  }
+});
+
+describe("atLeastFailures", () => {
+  it("handles the edges", () => {
+    assert.equal(atLeastFailures(3, 0, 0.1), 1);
+    assert.equal(atLeastFailures(3, 4, 0.1), 0);
+    assert.equal(atLeastFailures(3, 1, 0), 0);
+  });
+
+  it("matches the binomial tail", () => {
+    assert.ok(Math.abs(atLeastFailures(2, 2, 0.1) - 0.01) < 1e-12);
+    // 1 - 0.9^5 - 5 × 0.1 × 0.9^4
+    assert.ok(Math.abs(atLeastFailures(5, 2, 0.1) - 0.08146) < 1e-9);
+  });
+
+  it("keeps very small probabilities instead of rounding them to zero", () => {
+    const p = 1e-9;
+    const twoOfEleven = atLeastFailures(11, 2, p);
+    assert.ok(twoOfEleven > 0);
+    assert.ok(Math.abs(twoOfEleven - 55 * p * p) / (55 * p * p) < 1e-6);
+  });
+});
+
+describe("failures during a rebuild", () => {
+  const YEAR = 365.25 * 24 * 3600;
+  const pEach = (calc: Extract<Calculation, { ok: true }>) => (0.8 / 100) * (calc.rebuildSeconds / YEAR);
+
+  it("RAID 5: any further failure loses data, so there is no separate redundancy figure", () => {
+    const calc = ok({ level: "raid5" });
+    assert.ok(Math.abs(calc.dataLossProbability - (1 - (1 - pEach(calc)) ** 11)) < 1e-15);
+    assert.equal(calc.redundancyLossProbability, null);
+  });
+
+  it("RAID 6: data loss needs two more failures; one more only uses up redundancy", () => {
+    const calc = ok({ level: "raid6" });
+    const p = pEach(calc);
+    assert.equal(calc.dataLossProbability, atLeastFailures(11, 2, p));
+    assert.equal(calc.redundancyLossProbability, atLeastFailures(11, 1, p));
+    assert.ok(calc.dataLossProbability < (calc.redundancyLossProbability ?? 0) / 100);
+  });
+
+  it("RAID 6's redundancy figure is what RAID 5 reports as data loss", () => {
+    const raid5 = ok({ level: "raid5" });
+    const raid6 = ok({ level: "raid6" });
+    assert.ok(Math.abs((raid6.redundancyLossProbability ?? 0) - raid5.dataLossProbability) < 1e-15);
+  });
+
+  it("RAID-Z3 needs three more failures to lose data", () => {
+    const calc = ok({ level: "raidz3" });
+    assert.equal(calc.dataLossProbability, atLeastFailures(11, 3, pEach(calc)));
+    assert.equal(calc.redundancyLossProbability, atLeastFailures(11, 2, pEach(calc)));
+  });
+
+  it("RAID 60 only counts the degraded group", () => {
+    const calc = ok({ level: "raid60", driveCount: 24, groups: 3 });
+    assert.equal(calc.dataLossProbability, atLeastFailures(7, 2, pEach(calc)));
+  });
+
+  it("mirrors: a 2-way pair has no redundancy figure, a 3-way mirror does", () => {
+    const pair = ok({ level: "raid1", driveCount: 2 });
+    assert.equal(pair.redundancyLossProbability, null);
+    const triple = ok({ level: "raid1", driveCount: 3 });
+    const p = pEach(triple);
+    assert.ok(Math.abs(triple.dataLossProbability - p * p) < 1e-20);
+    assert.equal(triple.redundancyLossProbability, atLeastFailures(2, 1, p));
+  });
+
+  it("is not estimated without an annual failure rate", () => {
+    const calc = ok({ level: "raid6", afrPct: 0 });
+    assert.equal(calc.dataLossProbability, 0);
+    assert.equal(calc.redundancyLossProbability, 0);
+  });
+
+  it("RAID 0 has nothing to rebuild", () => {
+    const calc = ok({ level: "raid0" });
+    assert.equal(calc.dataLossProbability, 0);
+    assert.equal(calc.redundancyLossProbability, null);
   });
 });
 
